@@ -1,7 +1,8 @@
 # 384-bit EC and post-quantum signatures for authentication
 
-> **Status: in progress on `pqc-dev`.** §10 says what is implemented, what is
-> verified and what is still design. This document is the byte-level contract
+> **Status: implemented on `pqc-dev` (2026-12); verified on the simulator and
+> against a real bridge in the demo, not yet on a physical card.** §10 says
+> what is implemented and how far each part is verified. This document is the byte-level contract
 > between the bridge, the card applet (0.5), the card SDK, impala-lib, the
 > Android demo, impalactl and the Soroban verifier. Bytes and names here are
 > pinned by tests on each side; change them on every side or not at all.
@@ -314,6 +315,10 @@ Additive; run before rolling the binary.
   CHECK (`p256`, `p384`); `public_key_hex` widens to `VARCHAR(194)`.
 
 ## 8. Security notes
+
+The reasoning behind the move, the current guidance (NIST IR 8547, FIPS 204,
+CNSA 2.0, BSI, Stellar) and the operator plan for retiring P-256 are in
+[`p256-deprecation.md`](p256-deprecation.md).
 
 - **Harvest-now-forge-later does not apply to signatures.** A signature
   scheme broken in the future cannot forge a sign-in in the past. The value
