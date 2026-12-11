@@ -25,6 +25,7 @@ import com.payala.impala.demo.card.TapProgress
 import com.payala.impala.demo.card.TapStep
 import com.payala.impala.demo.log.AppLogger
 import com.payala.impala.demo.model.AuthenticateRequest
+import com.payala.impala.demo.card.CardAuthKeyRegistration
 import com.payala.impala.demo.model.CardAuthRequest
 import com.payala.impala.demo.model.CardChallengeRequest
 import com.payala.impala.demo.model.SetCardStellarKeyRequest
@@ -56,6 +57,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * (lowercase hex) over the legacy bridge challenge, to exchange at
  * `POST /auth/card`; [sep10Fallback] says why a card that has a Stellar key
  * was signed in that way.
+ *
+ * A card with a P-384 authentication key (applet 0.5) signed that challenge
+ * with both of its keys: [signatureHex] is the P-256 signature, where it
+ * always was, and [signatureP384Hex] the P-384 one. Both are posted
+ * (docs/pqc-p384.md §4.4); the bridge decides which one counts.
  */
 data class CardLoginTap(
     val identity: CardIdentity,
@@ -71,7 +77,28 @@ data class CardLoginTap(
     val deviceSignatureHex: String? = null,
     /** The Stellar address that signed, for a SEP-10 tap (a public account id; shown in Settings). */
     val stellarAddress: String? = null,
-)
+    /** The legacy challenge signed by the card's P-384 authentication key, to post as `signature_p384`; null for a card without one. */
+    val signatureP384Hex: String? = null,
+    /** The PIN proof under the same key, to post as `pin_proof_p384`. */
+    val pinProofP384Hex: String? = null,
+) {
+    /**
+     * The `POST /auth/card` body for a legacy tap: everything the card
+     * signed, each value in its own field. A caller that builds the request
+     * from [signatureHex] alone locks out a card whose authentication key the
+     * bridge has registered.
+     */
+    fun cardAuthRequest(): CardAuthRequest = CardAuthRequest(
+        card_id = identity.wireCardId,
+        signature = signatureHex,
+        pin_proof = pinProofHex,
+        device_key_id = deviceKeyId,
+        device_signature = deviceSignatureHex,
+        // Not "both or neither": each is sent when the card made it.
+        signature_p384 = signatureP384Hex,
+        pin_proof_p384 = pinProofP384Hex,
+    )
+}
 
 /**
  * ViewModel managing the authentication state for [LoginActivity].
@@ -395,6 +422,7 @@ class LoginViewModel : ViewModel() {
                     result.identity, result.signatureHex, sep10Fallback = result.fallback,
                     stellarKey = result.stellarKey, pinProofHex = result.pinProofHex,
                     deviceKeyId = result.deviceKeyId, deviceSignatureHex = result.deviceSignatureHex,
+                    signatureP384Hex = result.signatureP384Hex, pinProofP384Hex = result.pinProofP384Hex,
                 )
             }
         }
@@ -440,6 +468,15 @@ class LoginViewModel : ViewModel() {
      * (`PUT /card/stellar-key`) before the login completes, so the card's next
      * login uses SEP-10. The bridge verifies the card's own signatures over
      * the key; a failure of this step is logged and changes nothing.
+     *
+     * A second follow-up, on both paths: a card that holds a P-384
+     * authentication key (applet 0.5) has it registered
+     * (`PUT /card/auth-key`, [CardAuthKeyRegistration]) once the session is
+     * open. The bridge never says whether it already has the key, so it is
+     * offered at each card login and a repeat answers success. From the first
+     * success on the bridge verifies this card under the P-384 key only, which
+     * is why the tap always sends both signatures. A failure is logged, and
+     * the card keeps signing in with its P-256 key.
      */
     fun loginWithCard(
         api: BridgeApiService,
@@ -468,15 +505,7 @@ class LoginViewModel : ViewModel() {
                             return@runLogin
                         }
                     } else {
-                        api.cardTokenExchange(
-                            CardAuthRequest(
-                                card_id = identity.wireCardId,
-                                signature = tap.signatureHex,
-                                pin_proof = tap.pinProofHex,
-                                device_key_id = tap.deviceKeyId,
-                                device_signature = tap.deviceSignatureHex,
-                            )
-                        )
+                        api.cardTokenExchange(tap.cardAuthRequest())
                     }
                     @Suppress("SENSELESS_COMPARISON") // Gson can leave a non-null field null
                     if (!exchangeResponse.success || exchangeResponse.refresh_token == null) {
@@ -500,6 +529,9 @@ class LoginViewModel : ViewModel() {
                     )
                     completeTokenFlow(api, tokenManager, exchangeResponse.refresh_token, accountId, "card") {
                         registerStellarKeyAfterFallback(api, tap)
+                        // A card with a P-384 authentication key: make sure the bridge has it
+                        // (a no-op answer when it does). Reported in the log, never fatal.
+                        CardAuthKeyRegistration.register(api, tap.identity, "Auth")
                     }
                 }
             } finally {

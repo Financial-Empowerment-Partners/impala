@@ -26,8 +26,9 @@ import kotlin.test.assertTrue
  * The contract it pins (impala-card/README.md, "Platform dependencies"):
  * a CAP built for a later level does not load; a card that loads its CAP but
  * lacks a piece of the Ed25519 engine installs and works as a legacy card;
- * every other card signs SEP-10 challenges that the JDK verifies; and the
- * P-256 card login works on all of them.
+ * every other card signs SEP-10 challenges that the JDK verifies; the
+ * P-256 card login works on all of them; and, whatever the CAP and the level,
+ * a card has a P-384 authentication key exactly when its hardware has P-384.
  */
 class CardHardwareInteropTest {
     private val server = ByteArray(32) { (0xC0 + it).toByte() }
@@ -45,6 +46,31 @@ class CardHardwareInteropTest {
         val nonce = ByteArray(32) { (it * 5 + 1).toByte() }
         val signature = card.sdk.signAuthChallenge(nonce).toByteArray()
         assertTrue(Jca.verifyP256(Jca.jcaPublicKey(card.pub65), "IMPALA-AUTH:".encodeToByteArray() + card.accountId + nonce, signature), "$what: SIGN_AUTH")
+    }
+
+    /**
+     * P-384 on this hardware (docs/pqc-p384.md §4): a card that has it holds an
+     * authentication key, bound at personalization, says so in policy bit 0x08
+     * and signs in with it; a card that lacks it says so, refuses both commands
+     * with 0x623D and is otherwise the same card.
+     */
+    private fun assertAuthKey(card: PersonalizedCard, expected: Boolean, what: String) {
+        val uv = assertNotNull(card.sdk.getUserVerification(), "$what: GET_USER_VERIFICATION")
+        assertEquals(expected, uv.authKey, "$what: policy bit 0x08")
+        val nonce = ByteArray(32) { (it * 3 + 7).toByte() }
+        if (!expected) {
+            assertNull(card.sdk.getAuthKey(), "$what: no authentication key")
+            assertEquals(0x623D, swOf(card.bibo.transceive(byteArrayOf(0x00, Constants.INS_GET_AUTH_KEY, 0, 0))), "$what: GET_AUTH_KEY")
+            assertEquals(0x623D, assertFailsWith<ImpalaException> { card.sdk.signAuthChallenge384(nonce) }.statusWord, "$what: SIGN_AUTH_384")
+            return
+        }
+        val key = assertNotNull(card.sdk.getAuthKey(), "$what: an authentication key")
+        assertTrue(key.isBound, "$what: cross-signed at PERSONALIZE")
+        val signature = card.sdk.signAuthChallenge384(nonce).toByteArray()
+        assertTrue(
+            Jca.verifyP384(Jca.jcaPublicKey384(key.publicKey), "IMPALA-AUTH:".encodeToByteArray() + card.accountId + nonce, signature),
+            "$what: SIGN_AUTH_384"
+        )
     }
 
     /** A card with a Stellar key made by [engine]: bound at personalization, and it signs a SEP-10 challenge the JDK verifies. */
@@ -114,6 +140,9 @@ class CardHardwareInteropTest {
             Triple(CardPlatform.JC305_SMALL_RAM, "soft", null),
             Triple(CardPlatform.JC305_TIGHT_RAM, "soft", null),
             Triple(CardPlatform.JC305_NO_XY, "none", null),
+            // JavaCard 3.0.5 without P-384: the Stellar key is untouched, the authentication key is not there
+            Triple(CardPlatform.JC305_NO_P384, "soft", soft),
+            Triple(CardPlatform.JC305_NO_P384, "none", null),
             // JavaCard 3.1
             Triple(CardPlatform.JC31, "native", native),
             Triple(CardPlatform.JC31, "soft", soft),
@@ -130,14 +159,21 @@ class CardHardwareInteropTest {
             Triple(CardPlatform.JC32_NO_EDDSA, "native", null),
             Triple(CardPlatform.JC32_NO_EDDSA, "soft", soft),
             Triple(CardPlatform.JC32_NO_KEY_IMPORT, "native", null),
-            Triple(CardPlatform.JC32_NO_KEY_IMPORT, "soft", soft)
+            Triple(CardPlatform.JC32_NO_KEY_IMPORT, "soft", soft),
+            // JavaCard 3.2 without P-384: the same, under either engine
+            Triple(CardPlatform.JC32_NO_P384, "native", native),
+            Triple(CardPlatform.JC32_NO_P384, "soft", soft)
         )
+        // P-384 is the hardware's, whatever the CAP: only the two models named for lacking it lack it.
+        val withoutP384 = setOf(CardPlatform.JC305_NO_P384, CardPlatform.JC32_NO_P384)
+        assertEquals(withoutP384, CardPlatform.presets().filter { !it.ecFp384() }.toSet())
         for ((n, row) in expected.withIndex()) {
             val (platform, variant, engine) = row
             val what = "${platform.name()} + $variant CAP"
             val card = card(platform, variant, n % 14 + 1)
             assertEquals(variant, bibo(card).capVariant.id)
             if (engine == null) assertLegacyCard(card, what) else assertSignsSep10(card, engine, what)
+            assertAuthKey(card, platform !in withoutP384, what)
         }
         // Every named card model appears above, so a new preset cannot be added without saying what it does.
         assertEquals(CardPlatform.presets().toSet(), expected.map { it.first }.toSet())
@@ -222,6 +258,9 @@ class CardHardwareInteropTest {
      * of the two PIN objects (the platform's, booked like the rest). Cleared
      * on deselect: the legacy functions, the software engine's work area, and
      * the SEP-10 challenge stage (a 672-byte buffer and two shorts of state).
+     * P-384 (applet 0.5) adds nothing to either: the authentication key signs
+     * into the scratch buffer the applet already had, and the test below holds
+     * the totals of applet 0.4 on a card with P-384 and on one without.
      */
     private val reset = 558 + 2
     private val legacyDeselect = 179
@@ -246,6 +285,10 @@ class CardHardwareInteropTest {
         assertEquals(739, none.first + none.second)
         assertEquals(1415, native.first + native.second)
         assertEquals(1896, soft.first + soft.second)
+        // The same on a card without P-384: the authentication key costs no transient memory.
+        assertEquals(none, SimulatorBibo(ed25519 = "none", platform = CardPlatform.JC305_NO_P384).transientMemoryUsed)
+        assertEquals(soft, SimulatorBibo(ed25519 = "soft", platform = CardPlatform.JC305_NO_P384).transientMemoryUsed)
+        assertEquals(native, SimulatorBibo(ed25519 = "native", platform = CardPlatform.JC32_NO_P384).transientMemoryUsed)
     }
 
     @Test

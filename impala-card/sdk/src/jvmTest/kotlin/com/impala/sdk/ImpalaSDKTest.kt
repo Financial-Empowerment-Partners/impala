@@ -434,7 +434,7 @@ class ImpalaSDKTest {
     }
 
     @Test
-    fun `getPersonalization rejects sizes other than 159`() {
+    fun `getPersonalization rejects sizes other than 159 and 224`() {
         val mock = MockBIBO()
         val sdk = ImpalaSDK(mock)
         mock.respondWith(ByteArray(158))

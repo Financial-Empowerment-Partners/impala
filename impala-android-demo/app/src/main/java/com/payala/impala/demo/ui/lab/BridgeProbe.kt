@@ -72,10 +72,13 @@ class BridgeProbe(
         val issuerConfigured: Boolean?,
         val programIdHex: String?,
         val issuerFingerprint: String?,
+        /** The issuer key as the bridge sent it: 130 hex characters (P-256) or 194 (P-384). */
         val issuerPublicKeyHex: String?,
         /** The stellar.toml GET, or null when the build has no SEP-10 home domain. */
         val sep10Toml: Call? = null,
-        val sep10: Sep10Facts = Sep10Facts.NotConfigured
+        val sep10: Sep10Facts = Sep10Facts.NotConfigured,
+        /** `/card-issuer` `alg` (`p256` or `p384`); null from a bridge that does not send it, which is `p256`. */
+        val issuerAlg: String? = null
     ) {
         /** The bridge reports a Stellar network other than the one this build was made for. */
         val networkMismatch: Boolean
@@ -84,7 +87,7 @@ class BridgeProbe(
         /** What the Doctor needs from `/card-issuer`. A missing endpoint (404) counts as unconfigured. */
         val issuerFacts: IssuerFacts
             get() = when {
-                issuerConfigured == true -> IssuerFacts.Known(programIdHex, issuerPublicKeyHex)
+                issuerConfigured == true -> IssuerFacts.Known(programIdHex, issuerPublicKeyHex, issuerAlg)
                 issuerConfigured == false || issuer.httpCode == 404 -> IssuerFacts.Unconfigured
                 else -> IssuerFacts.Unreachable(issuer.failure ?: "PARSE")
             }
@@ -132,7 +135,8 @@ class BridgeProbe(
             issuerFingerprint = issuerJson?.str("fingerprint"),
             issuerPublicKeyHex = issuerJson?.str("public_key_hex"),
             sep10Toml = discovery.first,
-            sep10 = discovery.second
+            sep10 = discovery.second,
+            issuerAlg = issuerJson?.str("alg")
         )
     }
 

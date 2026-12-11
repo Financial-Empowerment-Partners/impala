@@ -144,12 +144,42 @@ var MfaAdminView = (function () {
         };
     }
 
+    /**
+     * The bridge's device-key signature suites (`sigsuite::ALL_SUITES`,
+     * docs/pqc-p384.md §2) and how each is shown. Display only: the bridge
+     * decides what a key proves.
+     */
+    var DEVICE_KEY_SUITES = {
+        'p256': { label: 'P-256', postQuantum: false },
+        'p384': { label: 'P-384', postQuantum: false },
+        'p384-mldsa44': { label: 'P-384 + ML-DSA-44', postQuantum: true },
+        'p384-mldsa65': { label: 'P-384 + ML-DSA-65', postQuantum: true },
+        'p384-mldsa87': { label: 'P-384 + ML-DSA-87', postQuantum: true }
+    };
+
+    /**
+     * How a device key's suite is shown. A bridge older than migration 042
+     * sends no `alg`: every key it has is P-256. A name this dashboard does
+     * not know (a newer bridge) is shown neutrally and never as post-quantum.
+     * @param {*} alg
+     * @returns {{name: string, label: string, postQuantum: boolean, known: boolean}}
+     */
+    function deviceKeySuite(alg) {
+        var name = (alg === undefined || alg === null || alg === '') ? 'p256' : str(alg);
+        if (Object.prototype.hasOwnProperty.call(DEVICE_KEY_SUITES, name)) {
+            var s = DEVICE_KEY_SUITES[name];
+            return { name: name, label: s.label, postQuantum: s.postQuantum, known: true };
+        }
+        return { name: '', label: 'Unknown suite', postQuantum: false, known: false };
+    }
+
     function normalizeDeviceKey(raw) {
         raw = isObject(raw) ? raw : {};
         return {
             keyId: str(raw.key_id),
             label: str(raw.label),
             platform: str(raw.platform),
+            suite: deviceKeySuite(raw.alg),
             userVerification: str(raw.user_verification) || 'none',
             createdAtUnix: nonNegativeInt(raw.created_at_unix)
         };
@@ -287,6 +317,7 @@ var MfaAdminView = (function () {
         sessionSummary: sessionSummary,
         normalizeAccountMfa: normalizeAccountMfa,
         normalizeDeviceKey: normalizeDeviceKey,
+        deviceKeySuite: deviceKeySuite,
         accountFactorSummary: accountFactorSummary,
         totpStepUpBody: totpStepUpBody,
         stepUpTokens: stepUpTokens,

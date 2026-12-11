@@ -1,0 +1,15 @@
+# cargo-audit configuration (read automatically by `cargo audit`).
+
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0387 — crypto-bigint < 0.7.6: timing variability in
+    # operations meant to be constant-time.
+    #
+    # The same finding, and the same record, as the entry in ../deny.toml
+    # (cargo-deny and cargo-audit keep separate ignore lists) and as
+    # ../../integration-test: crypto-bigint 0.5.5 arrives through
+    # soroban-env-host's elliptic-curve 0.13 and is part of the host emulator
+    # that native builds and tests link, not of the contract's WASM, with no
+    # secret key in reach. Remove the entries together. (2026-12-10)
+    "RUSTSEC-2026-0387",
+]

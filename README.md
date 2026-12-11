@@ -47,7 +47,7 @@ Six components span from on-chain smart contracts through a REST API server down
 
 ## Key Capabilities
 
-- **Hardware root of trust** — every smartcard carries its own EC key pair (secp256r1), PIN management, and on-card balance ledger. Authentication doesn't rely solely on passwords or software tokens.
+- **Hardware root of trust** — every smartcard carries its own EC key pair (secp256r1), from applet 0.5 a second, P-384 key for sign-in, PIN management, and on-card balance ledger. Authentication doesn't rely solely on passwords or software tokens.
 - **Dual-chain transaction records** — each transaction links its Stellar and Payala identifiers, enabling cross-ledger reconciliation and audit.
 - **Time-locked multisig custody** — the Soroban smart contract requires multiple authorized signers and a configurable time delay before tokens can be withdrawn or transferred. Operations can be cancelled during the delay window.
 - **Five authentication methods** — username/password (Argon2), Okta SSO (OIDC), NFC smartcard (ECDSA), Google Sign-In, GitHub OAuth.

@@ -9,9 +9,9 @@ package com.impala.sdk
  * INS codes identify the applet command to execute. Status words in the
  * response indicate success ([SW_OK] = 0x9000) or a specific error condition.
  *
- * This file mirrors `applet/.../Constants.java` byte-for-byte (applet 0.4:
- * transfer protocol v1, the Stellar key and cardholder verification for
- * sign-in); `ApduDocDriftTest` and
+ * This file mirrors `applet/.../Constants.java` byte-for-byte (applet 0.5:
+ * transfer protocol v1, the Stellar key, cardholder verification for
+ * sign-in and the P-384 authentication key and issuer); `ApduDocDriftTest` and
  * `ConstantsTest` pin the two together. Secure-channel INS live in [com.impala.sdk.scp03.SCP03Constants].
  */
 object Constants {
@@ -63,7 +63,20 @@ object Constants {
     const val INS_SET_SIGN_IN_POLICY: Byte = 0x3A    // P1 on / off; user PIN verified
     const val INS_CHANGE_USER_PIN: Byte = 0x3B       // new user PIN; user PIN verified
 
+    // P-384 authentication key and issuer (applet 0.5, docs/pqc-p384.md)
+    const val INS_GET_AUTH_KEY: Byte = 0x3C          // CLA 0x00 only (P1 key: 170 bytes, P1 proof: 104 bytes)
+    const val INS_SIGN_AUTH_384: Byte = 0x3D         // P1 plain / PIN proof; SIGN_AUTH with the P-384 key
+
+    // GET_AUTH_KEY parts (P1)
+    const val P1_AUTH_KEY_KEY: Byte = 0x00           // format(1) ‖ authPub(97) ‖ bindingSig(72)
+    const val P1_AUTH_KEY_PROOF: Byte = 0x01         // proofSig(104)
+
+    // GET_PERSONALIZATION layouts (P1): any value but WIDE is the legacy 159 bytes.
+    const val P1_PERSONALIZATION_LEGACY: Byte = 0x00
+    const val P1_PERSONALIZATION_WIDE: Byte = 0x02
+
     // SIGN_AUTH forms (P1): any value but PIN_PROOF is the plain form.
+    // SIGN_AUTH_384 takes exactly these two.
     const val P1_SIGN_AUTH_PLAIN: Byte = 0x00
     const val P1_SIGN_AUTH_PIN_PROOF: Byte = 0x01
 
@@ -77,6 +90,7 @@ object Constants {
     const val UV_POLICY_SIGN_IN_PIN: Byte = 0x01       // sign-in needs the user PIN verified
     const val UV_POLICY_SIGN_IN_PIN_FIXED: Byte = 0x02 // set at install: cannot be turned off
     const val UV_POLICY_PIN_PROVISIONED: Byte = 0x04   // a user PIN was provisioned: PIN proofs are possible
+    const val UV_POLICY_AUTH_KEY: Byte = 0x08          // the card holds a P-384 authentication key (SIGN_AUTH_384)
     const val UV_SESSION_PIN_VERIFIED: Byte = 0x01     // the user PIN is verified in this session
 
     // SIGN_SEP10 parts (P1)
@@ -140,8 +154,25 @@ object Constants {
     const val PROGRAM_BLOCK_LENGTH: Short = 81
     const val KEY_DIVERSIFICATION_LENGTH: Short = 10
     const val TRANSFER_PROTOCOL_VERSION: Byte = 0x01
-    const val CERT_VERSION: Byte = 0x01
+    const val CERT_VERSION: Byte = 0x01              // certificate of a P-256 issuer (ECDSA / SHA-256)
     const val MAX_COUNTER_JUMP: Short = 1024
+
+    // P-384 authentication key and issuer (applet 0.5, docs/pqc-p384.md)
+    const val P384_PUB_KEY_LENGTH: Short = 97        // 04 ‖ X(48) ‖ Y(48)
+    const val MAX_SIG_LENGTH_384: Short = 104        // DER ECDSA P-384 signature, and its zero-padded slot
+    const val CERT_VERSION_P384: Byte = 0x02         // certificate of a P-384 issuer (ECDSA / SHA-384)
+    const val ISSUER_ALG_NONE: Byte = 0x00           // no issuer key bound yet
+    const val ISSUER_ALG_P256: Byte = 0x01
+    const val ISSUER_ALG_P384: Byte = 0x02
+    const val PERSONALIZATION_WIDE_LENGTH: Short = 224     // state(1) ‖ flags(1) ‖ programId(16) ‖ currency(4) ‖ issuerAlg(1) ‖ issuerPubKey(97 slot) ‖ cardCert(104 slot)
+    const val TRANSFER_RESPONSE_LENGTH_P384: Short = 241   // sig(72) ‖ pubkey(65) ‖ cardCert(104), under a P-384 issuer
+    const val PROGRAM_BLOCK_LENGTH_P384: Short = 113       // install TLV: programId(16) ‖ issuerPubKey(97)
+    const val AUTH_KEY_RESPONSE_LENGTH: Short = 170        // format(1) ‖ authPub(97) ‖ bindingSig(72)
+    const val AUTH_KEY_FORMAT: Byte = 0x01
+    const val AKEY_BINDING_MESSAGE_LENGTH: Short = 142     // tag(12) ‖ 0x01 ‖ accountId(16) ‖ cardId(16) ‖ authPub(97)
+    const val AKEY_PROOF_MESSAGE_LENGTH: Short = 110       // tag(12) ‖ 0x02 ‖ accountId(16) ‖ cardId(16) ‖ ecPub(65)
+    const val AKEY_BINDING_VERSION: Byte = 0x01
+    const val AKEY_PROOF_VERSION: Byte = 0x02
 
     // Stellar key / SEP-10 lengths and versions
     const val ED25519_PUB_KEY_LENGTH: Short = 32
@@ -195,6 +226,7 @@ object Constants {
     const val SW_ERROR_TRANSFER_COUNTER_JUMP: Short = 0x623A
     const val SW_ERROR_PROGRAM_ALREADY_BOUND: Short = 0x623B
     const val SW_ERROR_STELLAR_KEY_MISSING: Short = 0x623C
+    const val SW_ERROR_AUTH_KEY_MISSING: Short = 0x623D
     const val SW_ERROR_SEP10_MALFORMED: Short = 0x6240
     const val SW_ERROR_SEP10_SEQUENCE_NOT_ZERO: Short = 0x6241
     const val SW_ERROR_SEP10_NOT_MANAGE_DATA: Short = 0x6242

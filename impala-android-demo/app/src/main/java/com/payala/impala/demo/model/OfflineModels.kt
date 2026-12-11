@@ -4,16 +4,26 @@ package com.payala.impala.demo.model
 // as amended by the contract addendum §A). Every amount is an integer in minor
 // units (Long); floating point never touches money in this app.
 
-/** Public `GET /card-issuer`: the program key and redemption identity, or `configured: false`. */
+/**
+ * Public `GET /card-issuer`: the program key and redemption identity, or
+ * `configured: false`. [alg] is the issuer key's curve, `p256` or `p384`
+ * (docs/pqc-p384.md §5.1); a bridge from before P-384 issuers sends none.
+ * [public_key_hex] is 130 hex characters for a P-256 key and 194 for a P-384
+ * one.
+ */
 data class CardIssuerResponse(
     val configured: Boolean? = null,
     val version: Int? = null,
     val public_key_hex: String? = null,
     val fingerprint: String? = null,
     val redemption_uuid: String? = null,
-    val program_id_hex: String? = null
+    val program_id_hex: String? = null,
+    val alg: String? = null
 ) {
     val isConfigured: Boolean get() = configured != false && redemption_uuid != null && public_key_hex != null
+
+    /** The issuer key's curve: [alg], where an absent one is `p256`. */
+    val issuerAlg: String get() = alg ?: "p256"
 }
 
 /** Owner `GET /offline/cards/{card_id}`: the bridge-side position and counters of one card. */

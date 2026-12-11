@@ -17,12 +17,21 @@ const (
 	insGetStellarKey       byte = 0x37
 	insSignSep10           byte = 0x38
 	insGetUserVerification byte = 0x39
+	insGetAuthKey          byte = 0x3C
+	insSignAuth384         byte = 0x3D
 	insGetVersion          byte = 0x64
 
 	p2UserPIN byte = 0x82
 
 	p1SignAuthPlain    byte = 0x00
 	p1SignAuthPinProof byte = 0x01
+
+	// GET_PERSONALIZATION P1 0x02 asks for the wide layout (applet 0.5); an
+	// older applet ignores P1 and answers the legacy one.
+	p1PersonalizationWide byte = 0x02
+
+	p1AuthKeyKey   byte = 0x00
+	p1AuthKeyProof byte = 0x01
 
 	p1Sep10Begin    byte = 0x00
 	p1Sep10Continue byte = 0x01
@@ -42,6 +51,7 @@ const (
 	SWOK                 uint16 = 0x9000
 	SWNotSupported       uint16 = 0x6D00
 	SWStellarKeyMissing  uint16 = 0x623C
+	SWAuthKeyMissing     uint16 = 0x623D
 	SWPinRequired        uint16 = 0x6690
 	SWConditions         uint16 = 0x6985
 	SWPinBlocked         uint16 = 0x69C0
@@ -64,6 +74,7 @@ var swNames = map[uint16]string{
 	0x6686: "ALREADY_INITIALIZED",
 	0x6688: "SCP03_MAC_FAILED: the command MAC does not verify (the session is closed)",
 	0x623C: "STELLAR_KEY_MISSING: the card has no Stellar key",
+	0x623D: "AUTH_KEY_MISSING: the card has no P-384 (no authentication key, no P-384 issuer)",
 	0x6240: "SEP10_MALFORMED: the card's parser refused the transaction's shape",
 	0x6241: "SEP10_SEQUENCE_NOT_ZERO",
 	0x6242: "SEP10_NOT_MANAGE_DATA: an operation is not manage-data, or the count is wrong",
@@ -244,19 +255,58 @@ const (
 	FlagStellarKey          byte = 0x80
 )
 
-// Personalization is GET_PERSONALIZATION (159 bytes).
+// Issuer key curves, as the bridge names them (GET /card-issuer `alg`).
+const (
+	IssuerAlgP256 = "p256"
+	IssuerAlgP384 = "p384"
+)
+
+// Shapes of the two curves (docs/pqc-p384.md §2).
+const (
+	P256PubKeyLength = 65
+	P384PubKeyLength = 97
+	MaxDERP256       = 72
+	MaxDERP384       = 104
+)
+
+// Certificate message versions: the version follows the issuer's curve.
+const (
+	CertVersionP256 byte = 0x01
+	CertVersionP384 byte = 0x02
+)
+
+// CertVersionFor is the CERT message version of an issuer curve.
+func CertVersionFor(issuerAlg string) byte {
+	if issuerAlg == IssuerAlgP384 {
+		return CertVersionP384
+	}
+	return CertVersionP256
+}
+
+// Personalization is GET_PERSONALIZATION: the wide layout of applet 0.5 (224
+// bytes, P1 0x02) or the legacy one (159 bytes, all an older applet answers).
 type Personalization struct {
 	State       byte
 	Flags       byte
 	ProgramID   []byte
 	Currency    []byte
 	Certificate bool
-	// IssuerPubKey is the 65-byte program key (nil while the slot is zero).
+	// Wide: the card answered the wide layout (applet 0.5 or newer).
+	Wide bool
+	// IssuerAlg is IssuerAlgP256 or IssuerAlgP384, or "" while no issuer key
+	// is known (not bound yet).
+	IssuerAlg string
+	// IssuerPubKey is the program key, 65 bytes (P-256) or 97 (P-384); nil
+	// while the card is not bound.
 	IssuerPubKey []byte
 	// CertificateDER is the trimmed certificate (nil while the slot is zero,
 	// or when the slot does not hold a DER signature).
 	CertificateDER []byte
 }
+
+// CertVersion is the version byte of this card's CERT message: 0x02 under a
+// P-384 issuer, 0x01 otherwise.
+func (p *Personalization) CertVersion() byte { return CertVersionFor(p.IssuerAlg) }
 
 // Initialized, ProgramBound, Personalized, PinProvisioned, Terminated: the
 // flag bits (and the state byte, for termination).
@@ -270,23 +320,56 @@ func (p *Personalization) Terminated() bool {
 	return p.State == StateTerminated || p.Flags&FlagTerminated != 0
 }
 
-// GetPersonalization reads GET_PERSONALIZATION.
+// GetPersonalization reads GET_PERSONALIZATION with P1 0x02 and tells the
+// layout by its length (docs/pqc-p384.md §5.3): 224 bytes from applet 0.5,
+// state ‖ flags ‖ programId(16) ‖ currency(4) ‖ issuerAlg(1) ‖
+// issuerPubKey(97 slot) ‖ cardCert(104 slot); 159 bytes from an older applet,
+// which ignores P1, with a 65-byte key and a 72-byte certificate slot.
 func (c *Card) GetPersonalization() (*Personalization, error) {
 	const step = "read the personalization"
-	d, err := c.exchange(step, "GET_PERSONALIZATION", 0, insGetPersonalization, 0, 0, nil)
+	d, err := c.exchange(step, "GET_PERSONALIZATION P1=02", 0, insGetPersonalization, p1PersonalizationWide, 0, nil)
 	if err != nil {
 		return nil, err
 	}
-	if len(d) != 159 {
-		return nil, &ProtocolError{step, fmt.Sprintf("%d bytes, expected 159", len(d))}
+	p, err := ParsePersonalization(d)
+	if err != nil {
+		return nil, &ProtocolError{step, err.Error()}
+	}
+	return p, nil
+}
+
+// ParsePersonalization parses a GET_PERSONALIZATION answer of either layout.
+func ParsePersonalization(d []byte) (*Personalization, error) {
+	if len(d) != 159 && len(d) != 224 {
+		return nil, fmt.Errorf("%d bytes, expected 159 or 224", len(d))
 	}
 	p := &Personalization{State: d[0], Flags: d[1], ProgramID: d[2:18], Currency: d[18:22]}
-	if !allZero(d[22:87]) {
-		p.IssuerPubKey = d[22:87]
+	if len(d) == 159 {
+		if !allZero(d[22:87]) {
+			p.IssuerPubKey, p.IssuerAlg = d[22:87], IssuerAlgP256
+		}
+		if !allZero(d[87:159]) {
+			p.Certificate = true
+			p.CertificateDER, _ = TrimDER(d[87:159])
+		}
+		return p, nil
 	}
-	if !allZero(d[87:159]) {
+	p.Wide = true
+	keySlot, certSlot := d[23:120], d[120:224]
+	switch d[22] {
+	case 0x00:
+	case 0x01:
+		p.IssuerPubKey, p.IssuerAlg = keySlot[:P256PubKeyLength], IssuerAlgP256
+		// A P-256 certificate fills at most 72 bytes of the slot.
+		certSlot = certSlot[:MaxDERP256]
+	case 0x02:
+		p.IssuerPubKey, p.IssuerAlg = keySlot, IssuerAlgP384
+	default:
+		return nil, fmt.Errorf("unknown issuer algorithm 0x%02x", d[22])
+	}
+	if !allZero(d[120:224]) {
 		p.Certificate = true
-		p.CertificateDER, _ = TrimDER(d[87:159])
+		p.CertificateDER, _ = TrimDER(certSlot)
 	}
 	return p, nil
 }
@@ -300,10 +383,12 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// TrimDER trims a zero-padded slot (8..72 bytes) to the DER signature it
-// carries: slot[1] + 2 bytes of a slot that starts 0x30 (TransferProtocol.trimDer).
+// TrimDER trims a zero-padded slot (8..104 bytes: a 72-byte P-256 slot or a
+// 104-byte P-384 one) to the DER signature it carries: slot[1] + 2 bytes of a
+// slot that starts 0x30 (TransferProtocol.trimDer / trimDer384). The DER
+// length is one byte for both curves.
 func TrimDER(slot []byte) ([]byte, error) {
-	if len(slot) < 8 || len(slot) > 72 || slot[0] != 0x30 {
+	if len(slot) < 8 || len(slot) > MaxDERP384 || slot[0] != 0x30 {
 		return nil, errors.New("not a DER signature slot")
 	}
 	n := int(slot[1]) + 2
@@ -346,8 +431,11 @@ type UserVerification struct {
 	SignInPinRequired bool
 	SignInPinFixed    bool
 	PinProvisioned    bool
-	PinVerified       bool
-	TriesLeft         int
+	// AuthKey: the card holds a P-384 authentication key (policy bit 0x08,
+	// applet 0.5) and signs every sign-in challenge with both keys.
+	AuthKey     bool
+	PinVerified bool
+	TriesLeft   int
 }
 
 // GetUserVerification reads GET_USER_VERIFICATION; nil for an applet older
@@ -371,6 +459,7 @@ func (c *Card) GetUserVerification() (*UserVerification, error) {
 		SignInPinRequired: d[1]&0x01 != 0,
 		SignInPinFixed:    d[1]&0x02 != 0,
 		PinProvisioned:    d[1]&0x04 != 0,
+		AuthKey:           d[1]&0x08 != 0,
 		PinVerified:       d[3]&0x01 != 0,
 		TriesLeft:         int(d[2]),
 	}, nil
@@ -423,6 +512,64 @@ func (c *Card) GetStellarKey() (*StellarKey, error) {
 	return k, nil
 }
 
+// AuthKey is GET_AUTH_KEY (applet 0.5): the card's P-384 authentication key
+// and its two cross-signatures (docs/pqc-p384.md §4.3).
+type AuthKey struct {
+	// PublicKey is the 97-byte uncompressed P-384 point.
+	PublicKey []byte
+	// BindingSig is the card P-256 key's trimmed DER signature over AKEY
+	// message 0x01, ProofSig the authentication key's trimmed DER signature
+	// over AKEY message 0x02; nil while the card is not personalized.
+	BindingSig []byte
+	ProofSig   []byte
+}
+
+// Bound reports whether both cross-signatures are present.
+func (k *AuthKey) Bound() bool { return k.BindingSig != nil && k.ProofSig != nil }
+
+// GetAuthKey reads the card's P-384 authentication key: GET_AUTH_KEY P1 00
+// (format 0x01 ‖ authPub(97) ‖ bindingSig slot(72)), then P1 01 (proofSig
+// slot(104)). nil when the card has none: 0x623D (a platform without P-384),
+// or 0x6D00 on an applet older than 0.5; the second part is then not asked.
+func (c *Card) GetAuthKey() (*AuthKey, error) {
+	const step = "read the card's authentication key"
+	d, err := c.exchange(step, "GET_AUTH_KEY P1=00", 0, insGetAuthKey, p1AuthKeyKey, 0, nil)
+	if sw := SWOf(err); sw == SWAuthKeyMissing || sw == SWNotSupported {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	proof, err := c.exchange(step, "GET_AUTH_KEY P1=01", 0, insGetAuthKey, p1AuthKeyProof, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(d) != 170 {
+		return nil, &ProtocolError{step, fmt.Sprintf("%d bytes, expected 170", len(d))}
+	}
+	if len(proof) != MaxDERP384 {
+		return nil, &ProtocolError{step, fmt.Sprintf("the proof is %d bytes, expected 104", len(proof))}
+	}
+	if d[0] != 0x01 {
+		return nil, &ProtocolError{step, fmt.Sprintf("unknown format 0x%02x", d[0])}
+	}
+	k := &AuthKey{PublicKey: append([]byte(nil), d[1:98]...)}
+	if k.PublicKey[0] != 0x04 {
+		return nil, &ProtocolError{step, "the authentication key is not a 97-byte uncompressed point"}
+	}
+	if !allZero(d[98:170]) {
+		if k.BindingSig, err = TrimDER(d[98:170]); err != nil {
+			return nil, &ProtocolError{step, "the binding signature slot: " + err.Error()}
+		}
+	}
+	if !allZero(proof) {
+		if k.ProofSig, err = TrimDER(proof); err != nil {
+			return nil, &ProtocolError{step, "the proof signature slot: " + err.Error()}
+		}
+	}
+	return k, nil
+}
+
 // VerifyUserPIN sends VERIFY_PIN (P2 0x82) with the PIN as four digit
 // values. A wrong PIN answers 0x69Cn (n tries left), a blocked one 0x69C0.
 func (c *Card) VerifyUserPIN(pin string) error {
@@ -463,6 +610,51 @@ func (c *Card) SignAuth(challenge []byte, pinProof bool) ([]byte, error) {
 		return nil, &ProtocolError{step, fmt.Sprintf("%d bytes, not a DER ECDSA signature", len(d))}
 	}
 	return d, nil
+}
+
+// SignAuth384 is SIGN_AUTH with the card's P-384 authentication key
+// (SIGN_AUTH_384, applet 0.5): the same two messages, ECDSA/SHA-384, a DER
+// signature of 8..104 bytes. 0x623D: the card has no such key.
+func (c *Card) SignAuth384(challenge []byte, pinProof bool) ([]byte, error) {
+	if len(challenge) < 8 || len(challenge) > 64 {
+		return nil, fmt.Errorf("a card challenge is 8..64 bytes, got %d", len(challenge))
+	}
+	p1, step, cmd := p1SignAuthPlain, "sign the sign-in challenge with the P-384 key", "SIGN_AUTH_384 P1=00"
+	if pinProof {
+		p1, step, cmd = p1SignAuthPinProof, "make the PIN proof with the P-384 key", "SIGN_AUTH_384 P1=01"
+	}
+	d, err := c.exchange(step, cmd, 0, insSignAuth384, p1, 0, challenge)
+	if err != nil {
+		return nil, err
+	}
+	if len(d) < 8 || len(d) > MaxDERP384 || d[0] != 0x30 {
+		return nil, &ProtocolError{step, fmt.Sprintf("%d bytes, not a DER ECDSA signature", len(d))}
+	}
+	return d, nil
+}
+
+// SignAuthBoth is the whole sign-in rule of a card with two keys
+// (docs/pqc-p384.md §4.4, the SDK's CardAuthFlow.both): SIGN_AUTH always,
+// then SIGN_AUTH_384 when the card reported an authentication key (authKey:
+// policy bit 0x08 of GET_USER_VERIFICATION). The client sends both and the
+// bridge decides which counts. p384 is nil for a card without the key, and
+// for one that reported it and then answers 0x623D; any other refusal of
+// either command is the error, never a dropped signature.
+func (c *Card) SignAuthBoth(challenge []byte, pinProof, authKey bool) (p256, p384 []byte, err error) {
+	if p256, err = c.SignAuth(challenge, pinProof); err != nil {
+		return nil, nil, err
+	}
+	if !authKey {
+		return p256, nil, nil
+	}
+	p384, err = c.SignAuth384(challenge, pinProof)
+	if SWOf(err) == SWAuthKeyMissing {
+		return p256, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return p256, p384, nil
 }
 
 // SignSep10 has the card sign a SEP-10 challenge transaction with its
@@ -507,6 +699,9 @@ type Identity struct {
 	CardID          []byte // 16-byte UUID
 	ECPubKey        []byte // nil when the card has no EC key yet
 	Personalization *Personalization
+	// AuthKey is the card's P-384 authentication key (applet 0.5); nil for
+	// an older applet or a card without P-384.
+	AuthKey *AuthKey
 }
 
 // WireCardID is the bridge's card_id: 32 lowercase hex characters.
@@ -529,7 +724,8 @@ func FormatUUID(b []byte) string {
 
 // ReadIdentity reads the identity with the SDK's order (CardIdentity.read):
 // the version gate first, so a 0.1 applet fails before any newer command. A
-// card without an EC key yet (0x6230) yields a nil ECPubKey.
+// card without an EC key yet (0x6230) yields a nil ECPubKey. GET_AUTH_KEY
+// exists from applet 0.5 on; an older card is not asked.
 func ReadIdentity(c *Card) (*Identity, error) {
 	v, err := c.GetVersion()
 	if err != nil {
@@ -553,7 +749,13 @@ func ReadIdentity(c *Card) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{Version: v, AccountID: account, CardID: cardID, ECPubKey: pub, Personalization: p}, nil
+	var auth *AuthKey
+	if v.AtLeast(0, 5) {
+		if auth, err = c.GetAuthKey(); err != nil {
+			return nil, err
+		}
+	}
+	return &Identity{Version: v, AccountID: account, CardID: cardID, ECPubKey: pub, Personalization: p, AuthKey: auth}, nil
 }
 
 // RequireSigner fails unless the card can sign in: personalized, not

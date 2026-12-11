@@ -14,7 +14,7 @@
 # The card PIN proof over the same SEP-10 tap (card + PIN in one tap) is exercised by the applet/SDK/lib
 # unit suites and CardSep10E2ETest; this lane covers the factors a browser or script drives.
 # Crypto: scripts/mfa-factor.py (TOTP, stdlib only; it also builds the IMPALA-DKEY: assertion message) and
-# openssl for the P-256 device key — no app, no emulator.
+# openssl for the device keys (P-256, then P-384) — no app, no emulator.
 # Usage: scripts/scenario-14-mfa.sh
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -30,11 +30,12 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/impala-mfa.XXXXXX")"
 HOLDER="$DEMO_HOLDER_ID"
 # Whatever happens below, the holder is left as it was found: a mandate this run turned on is lifted and a
 # device key it enrolled is removed, so a failed assertion cannot leave the account locked behind MFA.
-MANDATED=0; KEY_ID=""; KEY_LIVE=0; ADMIN_JWT=""
+MANDATED=0; KEY_ID=""; KEY_LIVE=0; KEY384_ID=""; ADMIN_JWT=""
 restore() {
   if [ -n "$ADMIN_JWT" ]; then
     [ "$MANDATED" = 1 ] && { bridge_api PUT "/admin/accounts/$HOLDER/mfa-policy" "$ADMIN_JWT" '{"required":false}' >/dev/null 2>&1 || true; }
     [ "$KEY_LIVE" = 1 ] && { bridge_api DELETE "/admin/accounts/$HOLDER/mfa/device-keys/$KEY_ID" "$ADMIN_JWT" >/dev/null 2>&1 || true; }
+    [ -n "$KEY384_ID" ] && { bridge_api DELETE "/admin/accounts/$HOLDER/mfa/device-keys/$KEY384_ID" "$ADMIN_JWT" >/dev/null 2>&1 || true; }
   fi
   rm -rf "$WORK"; cleanup_tmp
 }
@@ -96,6 +97,47 @@ ch3="$(bridge_api POST /mfa/challenge "$HJWT_BAD" '{}' | jq -r '.challenge')"
 bridge_api POST /mfa/step-up "$HJWT_BAD" \
   "$(jq -cn --arg c "$ch3" --arg k "$KEY_ID" '{mfa_type:"device", challenge:$c, key_id:$k, device_signature:"deadbeef"}')" >/dev/null 2>&1 || true
 check "a device step-up with a bad signature is refused (401)" [ "$(http_code)" = 401 ]
+
+# A device key has a signature suite (docs/pqc-p384.md §2-3). A P-384 key signs the version-2 message, which
+# names its suite, with SHA-384; the bridge verifies it under the suite stored at enrollment and no other.
+openssl ecparam -genkey -name secp384r1 -noout -out "$WORK/dev384.pem" 2>/dev/null
+DEV384_PUB="$(openssl ec -in "$WORK/dev384.pem" -pubout -outform DER 2>/dev/null | tail -c 97 | bin_to_hex)"
+check "a second device key, on P-384: a 97-byte uncompressed point" sh -c "[ \"${DEV384_PUB:0:2}\" = 04 ] && [ ${#DEV384_PUB} -eq 194 ]"
+ch4="$(bridge_api POST /mfa/challenge "$HJWT_MFA" '{}' | jq -r '.challenge')"
+python3 "$MFA" device-message "$HOLDER" 1 "$ch4" p384 > "$WORK/enroll384.bin"
+ENROLL384_SIG="$(openssl dgst -sha384 -sign "$WORK/dev384.pem" "$WORK/enroll384.bin" | bin_to_hex)"
+reg384="$(bridge_api POST /mfa/device-keys "$HJWT_MFA" "$(jq -cn --arg p "$DEV384_PUB" --arg c "$ch4" --arg s "$ENROLL384_SIG" \
+  '{public_key:$p, alg:"p384", label:"demo openssl P-384 key", platform:"demo", user_verification:"none", challenge:$c, signature:$s}')")"
+check_jq "POST /mfa/device-keys with alg p384 registers it (ECDSA P-384 / SHA-384 over the version-2 message)" \
+  '.success == true and (.key_id | test("^[0-9a-f-]{36}$"))' "$reg384"
+KEY384_ID="$(printf '%s' "$reg384" | jq -r '.key_id // empty')"
+check_jq "GET /mfa/device-keys names each key's suite (p256 and p384)" \
+  "([.[] | select(.key_id==\"$KEY_ID\" and .alg==\"p256\")] | length == 1) and ([.[] | select(.key_id==\"$KEY384_ID\" and .alg==\"p384\")] | length == 1)" \
+  "$(bridge_api GET /mfa/device-keys "$HJWT_MFA")"
+HJWT384="$(bridge_login "$HOLDER" "$IMPALA_HOLDER_PASSWORD")"
+ch5="$(bridge_api POST /mfa/challenge "$HJWT384" '{}' | jq -r '.challenge')"
+# The same P-384 key over the version-1 (P-256) message: a valid signature of the wrong bytes.
+python3 "$MFA" device-message "$HOLDER" 2 "$ch5" > "$WORK/stepup384-v1.bin"
+V1_SIG="$(openssl dgst -sha384 -sign "$WORK/dev384.pem" "$WORK/stepup384-v1.bin" | bin_to_hex)"
+bridge_api POST /mfa/step-up "$HJWT384" \
+  "$(jq -cn --arg c "$ch5" --arg k "$KEY384_ID" --arg s "$V1_SIG" '{mfa_type:"device", challenge:$c, key_id:$k, device_signature:$s}')" >/dev/null 2>&1 || true
+check "a P-384 key's signature over the version-1 message is refused (401): the suite is in the signed bytes" [ "$(http_code)" = 401 ]
+HJWT384="$(bridge_login "$HOLDER" "$IMPALA_HOLDER_PASSWORD")"
+ch6="$(bridge_api POST /mfa/challenge "$HJWT384" '{}' | jq -r '.challenge')"
+python3 "$MFA" device-message "$HOLDER" 2 "$ch6" p384 > "$WORK/stepup384.bin"
+STEPUP384_SIG="$(openssl dgst -sha384 -sign "$WORK/dev384.pem" "$WORK/stepup384.bin" | bin_to_hex)"
+dstep384="$(bridge_api POST /mfa/step-up "$HJWT384" "$(jq -cn --arg c "$ch6" --arg k "$KEY384_ID" --arg s "$STEPUP384_SIG" \
+  '{mfa_type:"device", challenge:$c, key_id:$k, device_signature:$s}')")"
+check_jq "POST /mfa/step-up (device) with the P-384 key makes a password session multi-factor" \
+  '.success == true and (.amr | index("dev")) != null and (.amr | index("mfa")) != null' "$dstep384"
+ch7="$(bridge_api POST /mfa/challenge "$HJWT_MFA" '{}' | jq -r '.challenge')"
+bridge_api POST /mfa/device-keys "$HJWT_MFA" "$(jq -cn --arg p "$DEV384_PUB" --arg c "$ch7" \
+  '{public_key:$p, alg:"p521", challenge:$c, signature:"3006020101020101"}')" >/dev/null 2>&1 || true
+check "an enrollment that names a suite the bridge does not know is refused (400), never taken as P-256" [ "$(http_code)" = 400 ]
+# The rest of the scenario counts on one device key: revoke the P-384 one.
+bridge_api DELETE "/mfa/device-keys/$KEY384_ID" "$HJWT_MFA" >/dev/null 2>&1 || true
+check "the P-384 key is revoked again (DELETE /mfa/device-keys/{key_id})" [ "$(http_code)" = 200 ]
+[ "$(http_code)" = 200 ] && KEY384_ID=""
 
 info "4/4 the admin surfaces and the per-account mandate the bridge enforces"
 ADMIN_JWT="$(admin_jwt)"

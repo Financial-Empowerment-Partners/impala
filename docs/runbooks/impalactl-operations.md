@@ -3,7 +3,7 @@
 **Audience:** operators managing accounts, roles and money-moving credentials
 from a terminal or a script.
 
-**Prerequisites:** Go 1.26+ to build; network reach to the bridge; an account on
+**Prerequisites:** Go 1.27+ to build; network reach to the bridge; an account on
 the target bridge. Privileged operations need the matching role: reserve and
 replenishment money operations take `treasurer` or `admin`; key and seed
 operations take `key-custodian` or `admin`; the cross-account read surfaces

@@ -6,7 +6,7 @@ The wrapper is **standalone / informational** with respect to the rest of Impala
 
 ## Structure
 
-Two independent Rust crates (no workspace root), plus scripts and deployment records:
+Three independent Rust crates (no workspace root, each with its own `Cargo.lock`), plus scripts and deployment records:
 
 ```
 impala-soroban/
@@ -19,8 +19,13 @@ impala-soroban/
 ├── testnet-tests/        # End-to-end tests against Stellar testnet (stellar-cli)
 │   ├── src/lib.rs         # CLI wrappers, identity management, constructor deploy
 │   └── tests/integration.rs
+├── pq-verifier/          # PqVerifier contract: ML-DSA verification (soroban-sdk 30, Protocol 30)
+│   ├── Cargo.toml        # own pin, independent of integration-test's 23.5.3
+│   ├── deny.toml         # cargo-deny policy (security.yml)
+│   ├── src/lib.rs        # contract
+│   └── src/test.rs       # unit tests + ignored WASM artifact gate (no snapshots)
 ├── scripts/
-│   ├── check-snapshots.sh    # orphan snapshot check (CI)
+│   ├── check-snapshots.sh    # orphan snapshot check for integration-test (CI)
 │   ├── check-manifests.sh    # deployment manifest validation (CI)
 │   └── verify-deployment.sh  # verify a manifest against the live chain
 └── deployments/          # one manifest per deployed instance (append-only)
@@ -213,6 +218,41 @@ Frozen ABI, pinned byte-for-byte by `test_event_abi_pins` (the `0` data values a
 `cargo test` runs the unit suite in-process: constructor and adversarial re-initialization tests, reservation and execution-model tests, `mock_auths(&[])` authorization tests (every privileged entry point must panic without auth; every permissionless one must succeed), storage-class and TTL tests (including the network-max clamp), the event ABI pin, and `invariants::state_machine` — a proptest state machine (`src/invariants.rs`) that drives random operation sequences through the `try_*` client against a reference model and checks the reservation, conservation, id, storage-class and configuration invariants after every op (64 cases locally, `PROPTEST_CASES=512` in CI; failing seeds persist to `proptest-regressions/invariants.txt`, commit them). Fixtures seed balances only through real `mint + wrap` with a full quorum; the only direct storage write in the suite is the tripwire test that corrupts a reservation on purpose.
 
 In unit tests, soroban-sdk 23.5.3's `register_stellar_asset_contract_v2` hardcodes the test SAC's asset code to `aaa`, so the issuer-pin tests build a real `USDC:<issuer>` SAC through the host directly (`make_usdc_sac`); everything else uses the `#[cfg(test)]` mock token `MockUsdc`, whose `name()` is the SAC-shaped `USDC:<issuer strkey>`.
+
+## Contract: PqVerifier (`pq-verifier/`)
+
+A stateless contract over the ML-DSA (FIPS 204) verification host functions that Stellar Protocol 30 added (CAP-0087): `docs/pqc-p384.md` §6. It holds no storage, no funds and no authority, and has no constructor.
+
+Like the wrapper it is **standalone / informational**: the bridge never calls it, and nothing in Impala depends on it being on a network. It has **not been deployed anywhere** (no manifest under `deployments/`, no release tag), and it can only run on a network at Protocol 30 or later.
+
+| Function | Checks |
+|---|---|
+| `verify(level: u32, public_key: Bytes, message: Bytes, signature: Bytes)` | A pure ML-DSA signature with an empty context string. `level` is 44, 65 or 87. |
+| `verify_device_assertion(suite: u32, purpose: u32, account_hash: BytesN<48>, challenge: BytesN<32>, public_key: Bytes, signature: Bytes)` | The ML-DSA half of a hybrid device assertion: rebuilds the 95-byte version-2 message of `docs/pqc-p384.md` §3.2 (`"IMPALA-DKEY:" ‖ 0x02 ‖ suite ‖ purpose ‖ account hash ‖ challenge`) and verifies the signature over it. `suite` is the Impala suite id `0x44`, `0x65` or `0x87`; `purpose` is 1..=255. |
+
+- Both return normally only for a signature that verifies. An input the contract itself refuses is a typed error (`UnsupportedLevel` = 1, `BadPublicKeyLength` = 2, `BadSignatureLength` = 3, `UnsupportedSuite` = 4, `BadPurpose` = 5); a signature that does not verify traps in the host (`Error(Crypto, InvalidInput)`), so the invocation fails either way.
+- Keys and signatures are the raw FIPS 204 encodings with exact lengths (1312/2420, 1952/3309, 2592/4627), checked before the host is called. `verify_device_assertion` takes the ML-DSA key and signature alone, not the composite key or the composite signature of `docs/pqc-p384.md` §2.
+- `verify_device_assertion` checks **one half** of a hybrid signature. A hybrid assertion is valid only if its ECDSA P-384 half verifies over the same message as well, which this contract does not check; a caller that needs the suite's guarantee must check both.
+- `level` and `suite` are different numbers: level 65 is suite `0x65` (= 101). Each entry point refuses the other's spelling.
+
+```bash
+cd pq-verifier
+cargo test                                               # in-process, host emulator 30; signs with the RustCrypto ml-dsa crate
+cargo clippy --all-targets -- -D warnings && cargo fmt -- --check
+cargo deny check advisories bans sources licenses
+
+# WASM. soroban-sdk 30 refuses a plain `cargo build --target …` of a contract:
+# its build script requires `stellar contract build` from stellar-cli 30+
+# (which also sets the target, wasm32v1-none). Needs `rustup target add wasm32v1-none`.
+stellar contract build --locked
+# Output: target/wasm32v1-none/release/soroban_impala_pq_verifier.wasm
+
+# Artifact gate: the built WASM, not the native contract, verifies in the pinned host
+PQ_VERIFIER_WASM=$PWD/target/wasm32v1-none/release/soroban_impala_pq_verifier.wasm \
+  cargo test wasm_artifact_verifies_in_pinned_host -- --ignored
+```
+
+The tests write no `test_snapshots/` (the contract has no state or events to record; `Env` is created with `capture_snapshot_at_drop: false`), so `scripts/check-snapshots.sh` does not cover this crate and does not need to. The message layout is pinned by a fixed vector in `src/test.rs` (suite `0x65`, purpose 2). The crate is on soroban-sdk 30.0.0 and stellar-cli 30 independently of the wrapper, whose 23.5.3 pin and `STELLAR_CLI_VERSION` are unchanged; CI builds it in its own `pq-verifier` job and uploads no artifact.
 
 ## Releases & deployments
 

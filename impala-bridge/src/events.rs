@@ -48,6 +48,13 @@ pub enum AccountEvent {
         account_id: String,
         card_id: String,
     },
+    /// A card gained its P-384 authentication key (`PUT /card/auth-key`,
+    /// 042): from here on the card signs in, steps up and proves its PIN
+    /// with that key only. The card id only, like the Stellar key's event.
+    CardAuthKeyRegistered {
+        account_id: String,
+        card_id: String,
+    },
     MfaEnrolled {
         account_id: String,
         mfa_type: String,
@@ -393,6 +400,7 @@ impl AccountEvent {
             AccountEvent::CardRegistered { .. } => "card.registered",
             AccountEvent::CardDeleted { .. } => "card.deleted",
             AccountEvent::CardStellarKeyRegistered { .. } => "card.stellar_key_registered",
+            AccountEvent::CardAuthKeyRegistered { .. } => "card.auth_key_registered",
             AccountEvent::MfaEnrolled { .. } => "mfa.enrolled",
             AccountEvent::MfaDeviceKeyRegistered { .. } => "mfa.device_key_registered",
             AccountEvent::MfaDeviceKeyRevoked { .. } => "mfa.device_key_revoked",
@@ -450,6 +458,7 @@ impl AccountEvent {
             | AccountEvent::CardRegistered { account_id, .. }
             | AccountEvent::CardDeleted { account_id, .. }
             | AccountEvent::CardStellarKeyRegistered { account_id, .. }
+            | AccountEvent::CardAuthKeyRegistered { account_id, .. }
             | AccountEvent::MfaEnrolled { account_id, .. }
             | AccountEvent::MfaDeviceKeyRegistered { account_id, .. }
             | AccountEvent::MfaDeviceKeyRevoked { account_id, .. }
@@ -528,6 +537,9 @@ impl AccountEvent {
             AccountEvent::CardRegistered { card_id, .. } => json!({ "card_id": card_id }),
             AccountEvent::CardDeleted { card_id, .. } => json!({ "card_id": card_id }),
             AccountEvent::CardStellarKeyRegistered { card_id, .. } => {
+                json!({ "card_id": card_id })
+            }
+            AccountEvent::CardAuthKeyRegistered { card_id, .. } => {
                 json!({ "card_id": card_id })
             }
             AccountEvent::MfaEnrolled { mfa_type, .. } => json!({ "mfa_type": mfa_type }),
@@ -931,6 +943,20 @@ mod tests {
         assert_eq!(e.data(), json!({ "fields": ["nickname"] }));
     }
 
+    #[test]
+    fn card_auth_key_payload_is_the_card_id_only() {
+        let e = AccountEvent::CardAuthKeyRegistered {
+            account_id: "acct-1".into(),
+            card_id: "ea94fa5b0f6b2abc1626bc50c0bd5e17".into(),
+        };
+        assert_eq!(e.event_type(), "card.auth_key_registered");
+        assert_eq!(e.account_id(), "acct-1");
+        assert_eq!(
+            e.data(),
+            json!({ "card_id": "ea94fa5b0f6b2abc1626bc50c0bd5e17" })
+        );
+    }
+
     /// Attaching a login credential is in the audit trail, and the payload
     /// is the card id alone: no address, no signature bytes.
     #[test]
@@ -1307,8 +1333,10 @@ mod tests {
             "mfa.device_key_registered",
             "mfa.device_key_revoked",
             "mfa.policy_changed",
+            // 042: a card's P-384 authentication key was registered.
+            "card.auth_key_registered",
         ];
-        assert_eq!(FROZEN.len(), 36);
+        assert_eq!(FROZEN.len(), 37);
         let src = include_str!("events.rs");
         let event_type_fn = src
             .find("pub fn event_type(&self)")

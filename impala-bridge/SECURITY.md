@@ -103,7 +103,13 @@ Physical cards authenticate via a challenge-response exchange
    challenge` — the pinned cross-stream contract (`CARD_AUTH_DOMAIN_PREFIX` in
    `src/constants.rs` ⇄ `AUTH_DOMAIN_TAG` in `ImpalaApplet.java`). The domain
    prefix guarantees an auth signature can never be replayed as a transfer
-   signature.
+   signature. An applet 0.5 card also holds a P-384 authentication key and
+   signs the same message a second time with it (`SIGN_AUTH_384`, SHA-384);
+   the client sends both (`signature`, `signature_p384`). Once that key is
+   registered on the card row (`PUT /card/auth-key`, both cross-signatures
+   verified), the bridge verifies the P-384 signature **only**: a P-256
+   signature no longer signs that card in (`cardkey::CardSigningKey`,
+   `docs/pqc-p384.md` §4.4).
 3. **`POST /auth/card {card_id, signature}`**: the live challenges are read
    without consuming anything, the active card row supplies the account id
    and the 65-byte uncompressed SEC1 public key, and the signature is verified

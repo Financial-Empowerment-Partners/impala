@@ -34,14 +34,15 @@ session() {
   kill "$pp" 2>/dev/null || true; wait "$pp" 2>/dev/null || true
 }
 
-# card <name> <platform> <description> <currency> <initial counter> <sim port> <proxy port>
+# card <name> <platform> <description> <currency> <initial counter> <sim port> <proxy port> [extra tool args...]
 card() {
   local name="$1" platform="$2" desc="$3" currency="$4" counter="$5" sim="$6" px="$7" stem what
+  shift 7
   port_open "$sim" && { echo "port $sim is in use" >&2; exit 1; }
   ( cd "$CARD" && ./gradlew -q :simulator:serve --args="--port $sim --platform $platform" > "$TMP/sim-$sim.log" 2>&1 & )
   local i=0; until port_open "$sim"; do i=$((i + 1)); [ "$i" -lt 180 ] || { cat "$TMP/sim-$sim.log" >&2; exit 1; }; sleep 1; done
-  session "$name" "$sim" "$px" --currency "$currency" --initial-counter "$counter"
-  session "$name-rerun" "$sim" "$px" --currency "$currency" --initial-counter "$counter"
+  session "$name" "$sim" "$px" --currency "$currency" --initial-counter "$counter" "$@"
+  session "$name-rerun" "$sim" "$px" --currency "$currency" --initial-counter "$counter" "$@"
   pkill -f "SimulatorApduServerKt --port $sim " 2>/dev/null || true
   for stem in "$name" "$name-rerun"; do
     if [ "$stem" = "$name" ]; then what="a blank, factory-installed card (ENFORCE, GP default SCP03 keys, not program-bound): the whole ceremony"
@@ -65,11 +66,13 @@ card() {
 # initial_counter=$counter
 # transport_keys=GP default (40 41 .. 4F for ENC, MAC and DEK)
 # The issuer's public key, the program id and the certificate are the ones the final
-# GET_PERSONALIZATION (00 34) reports: bytes 2..18, 22..87 and 87..159 (zero-padded DER).
+# GET_PERSONALIZATION (00 34 02, the wide layout of applet 0.5) reports: the program id in bytes 2..18,
+# the issuer's curve in byte 22 (01 p256, 02 p384), its key in the slot 23..120 (65 or 97 bytes,
+# left-aligned) and the certificate in the slot 120..224 (zero-padded DER).
 #
 # What the tool printed (its record):
 HEAD
-      for k in card_id account_uuid program_id currency cert_id applet_version stellar_address status; do
+      for k in card_id account_uuid program_id currency cert_id applet_version issuer_alg stellar_address auth_pubkey status; do
         printf '# record.%s=%s\n' "$k" "$(sed -n "s/^$k=//p" "$TMP/$stem.out" | head -n1)"
       done
       echo "#"
@@ -82,4 +85,8 @@ HEAD
 mkdir -p "$OUT"
 card jc305-soft jc305 "jc305 (a JavaCard 3.0.5 card), the default CAP with the software Ed25519 engine" XLM 0 9461 9471
 card jc32-native jc32 "jc32 (a JavaCard 3.2 card), the native CAP on the platform's own EdDSA" USDC 7 9462 9472
+# A P-384 issuer (docs/pqc-p384.md §5): PERSONALIZE part B carries a 97-byte key, part C a version-2 certificate.
+card jc305-soft-p384 jc305 "jc305 (a JavaCard 3.0.5 card), the default CAP with the software Ed25519 engine; the issuer key is P-384" XLM 0 9463 9473 --test-issuer-alg p384
+# A card without P-384: no authentication key (GET_AUTH_KEY answers 623D and the proof is not asked for).
+card jc305-no-p384 jc305-no-p384 "jc305-no-p384 (a JavaCard 3.0.5 card without P-384), the default CAP with the software Ed25519 engine" XLM 0 9464 9474
 echo "done: run 'go test ./...' in impalactl (the replays read these files)" >&2

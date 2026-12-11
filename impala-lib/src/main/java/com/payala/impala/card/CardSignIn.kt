@@ -5,6 +5,7 @@ import com.impala.sdk.flows.CardFlowException
 import com.impala.sdk.flows.CardIdentity
 import com.impala.sdk.flows.Hex
 import com.impala.sdk.models.StellarCardKey
+import com.impala.sdk.models.UserVerification
 import com.impala.sdk.stellar.Sep10Exception
 import com.payala.impala.stellar.Sep10Client
 import com.payala.impala.stellar.Sep10ClientException
@@ -51,7 +52,8 @@ sealed class CardSignInResult {
 
     /**
      * The card signed the legacy challenge: exchange [signatureHex] (DER,
-     * lowercase hex) at `POST /auth/card`. [fallback] says why SEP-10 was not
+     * lowercase hex) at `POST /auth/card`, with [signatureP384Hex] beside it
+     * when the card made one. [fallback] says why SEP-10 was not
      * used for a card that has a Stellar key; it is null for a card without one.
      * [stellarKey] is the card's Stellar key when the tap read it (public
      * values only), so that a caller told [Sep10Fallback.NOT_REGISTERED] can
@@ -69,6 +71,18 @@ sealed class CardSignInResult {
          *  produced one — post `device_key_id` + `device_signature`. */
         val deviceKeyId: String? = null,
         val deviceSignatureHex: String? = null,
+        /**
+         * The same challenge signed by the card's P-384 authentication key
+         * (`SIGN_AUTH_384`, DER hex), for a card that holds one (applet 0.5);
+         * null for any other card. Post it as `signature_p384` **together
+         * with** [signatureHex] as `signature`: the bridge counts the P-384
+         * one for a card whose key it has registered and the P-256 one for
+         * any other, and a client cannot know which (`docs/pqc-p384.md` §4.4).
+         * Leaving it out locks a registered card out.
+         */
+        val signatureP384Hex: String? = null,
+        /** The PIN proof's twin under the P-384 key (`pin_proof_p384`), when both a PIN proof and that key exist. */
+        val pinProofP384Hex: String? = null,
     ) : CardSignInResult() {
         override val mechanism: CardAuthMechanism get() = CardAuthMechanism.LEGACY
         override fun toString(): String = "CardSignInResult.Legacy(card=${identity.wireCardId}, fallback=$fallback)"
@@ -97,6 +111,14 @@ class SignInOptions @JvmOverloads constructor(
  * in the field. Any other card, and a card whose server cannot take SEP-10
  * ([Sep10Fallback]), signs the legacy challenge (`SIGN_AUTH`) in the same tap;
  * the caller exchanges that signature at `POST /auth/card` as before.
+ *
+ * A card with a P-384 authentication key (applet 0.5) signs the legacy
+ * challenge, and every PIN proof on either mechanism, with both of its keys
+ * (`SIGN_AUTH` then `SIGN_AUTH_384`), and both values are handed on: the
+ * bridge counts the P-384 one once it has the key registered and the P-256
+ * one until then (`docs/pqc-p384.md` §4.4). That is inside the legacy
+ * mechanism and not a fourth fallback: `SIGN_AUTH_384` answering `623D` means
+ * the card has no such key, and any other refusal fails the sign-in.
  *
  * Only the three [Sep10Fallback] cases fall back. Everything else is an error
  * and is thrown: a transport failure, a rate limit or lockout (429), a
@@ -155,6 +177,9 @@ class CardSignIn(
         // PIN is refused here unless one was supplied; a supplied PIN is
         // verified now so a PIN proof can be made (the `pin` factor). A wrong
         // or blocked PIN is an error, never a downgrade to a PIN-less sign-in.
+        // The same read-back says whether the card holds a P-384 authentication
+        // key (bit 0x08): such a card signs the legacy challenge and every PIN
+        // proof with both keys, and both are sent.
         val uv = CardAuthenticator.userVerification(session)
         if (uv != null && uv.signInPinRequired && options.pin == null) {
             throw CardFlowException(CardError.PinRequired)
@@ -166,8 +191,8 @@ class CardSignIn(
             false
         }
 
-        if (!identity.hasStellarKey) return legacy(session, identity, null, listener, options = options, pinVerified = pinVerified)
-        if (sep10 == null) return legacy(session, identity, Sep10Fallback.NOT_CONFIGURED, listener, options = options, pinVerified = pinVerified)
+        if (!identity.hasStellarKey) return legacy(session, identity, null, listener, uv, options = options, pinVerified = pinVerified)
+        if (sep10 == null) return legacy(session, identity, Sep10Fallback.NOT_CONFIGURED, listener, uv, options = options, pinVerified = pinVerified)
 
         val key = CardAuthenticator.stellarKey(session)
             // The flag said yes and the read says no: not a card to guess about.
@@ -178,44 +203,49 @@ class CardSignIn(
             listener?.onStep(Step.SIGNING)
             val envelope = CardAuthenticator.signSep10(session, key.publicKey, prepared.challenge)
             val extras = buildExtras(
-                session, DeviceKeyProtocol.PURPOSE_SEP10_SIGN_IN, prepared.challenge.hash, options, pinVerified
+                session, DeviceKeyProtocol.PURPOSE_SEP10_SIGN_IN, prepared.challenge.hash, options, pinVerified, uv
             )
             listener?.onStep(Step.SUBMITTING)
             return CardSignInResult.Sep10(identity, key.address, sep10.submit(prepared.webAuthEndpoint, envelope, extras))
         } catch (e: Exception) {
             val fallback = fallbackFor(e) ?: throw e
             listener?.onStep(Step.FALLING_BACK)
-            return legacy(session, identity, fallback, listener, key, options, pinVerified)
+            return legacy(session, identity, fallback, listener, uv, key, options, pinVerified)
         }
     }
 
     /** The PIN proof + device assertion for a SEP-10 sign-in, over the challenge hash. */
     private fun buildExtras(
         session: ImpalaCardSession, purpose: Byte, challenge32: ByteArray,
-        options: SignInOptions, pinVerified: Boolean
+        options: SignInOptions, pinVerified: Boolean, uv: UserVerification?
     ): com.payala.impala.stellar.Sep10PostExtras {
-        val pinProof = if (pinVerified) CardAuthenticator.signPinProof(session, challenge32) else null
+        val pinProof = if (pinVerified) CardAuthenticator.signPinProofBoth(session, challenge32, uv) else null
         val device = options.deviceSigner?.sign(purpose, challenge32)
-        return com.payala.impala.stellar.Sep10PostExtras(pinProof, device?.keyId, device?.signatureDerHex)
+        return com.payala.impala.stellar.Sep10PostExtras(
+            pinProof?.signatureHex, device?.keyId, device?.signatureDerHex, pinProof?.signature384Hex
+        )
     }
 
     private fun legacy(
         session: ImpalaCardSession, identity: CardIdentity, fallback: Sep10Fallback?, listener: Listener?,
-        stellarKey: StellarCardKey? = null, options: SignInOptions = SignInOptions(), pinVerified: Boolean = false
+        uv: UserVerification?, stellarKey: StellarCardKey? = null, options: SignInOptions = SignInOptions(), pinVerified: Boolean = false
     ): CardSignInResult {
         listener?.onStep(Step.CONTACTING_SERVER)
         val challengeHex = legacyChallenge.fetch(identity.wireCardId)
         listener?.onStep(Step.SIGNING)
-        val signatureHex = CardAuthenticator.signChallenge(session, challengeHex)
+        // SIGN_AUTH, then SIGN_AUTH_384 on a card with an authentication key.
+        val signatures = CardAuthenticator.signChallengeBoth(session, challengeHex, uv)
         val challengeBytes = Hex.decode(challengeHex)
-        val pinProof = if (pinVerified) CardAuthenticator.signPinProof(session, challengeBytes) else null
+        val pinProof = if (pinVerified) CardAuthenticator.signPinProofBoth(session, challengeBytes, uv) else null
         val device = if (challengeBytes.size == DeviceKeyProtocol.CHALLENGE_LENGTH) {
             options.deviceSigner?.sign(DeviceKeyProtocol.PURPOSE_CARD_SIGN_IN, challengeBytes)
         } else {
             null
         }
         return CardSignInResult.Legacy(
-            identity, signatureHex, fallback, stellarKey, pinProof, device?.keyId, device?.signatureDerHex
+            identity, signatures.signatureHex, fallback, stellarKey, pinProof?.signatureHex,
+            device?.keyId, device?.signatureDerHex,
+            signatureP384Hex = signatures.signature384Hex, pinProofP384Hex = pinProof?.signature384Hex
         )
     }
 

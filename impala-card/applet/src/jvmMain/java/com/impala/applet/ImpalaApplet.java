@@ -22,8 +22,15 @@ import static com.impala.applet.BuildConfig.GIT_HASH_SHORT;
 import static com.impala.applet.BuildConfig.GIT_REV_LIST;
 import static com.impala.applet.BuildConfig.MAJOR_VERSION;
 import static com.impala.applet.BuildConfig.MINOR_VERSION;
+import static com.impala.applet.Constants.AKEY_BINDING_MESSAGE_LENGTH;
+import static com.impala.applet.Constants.AKEY_BINDING_VERSION;
+import static com.impala.applet.Constants.AKEY_PROOF_MESSAGE_LENGTH;
+import static com.impala.applet.Constants.AKEY_PROOF_VERSION;
+import static com.impala.applet.Constants.AUTH_KEY_FORMAT;
+import static com.impala.applet.Constants.AUTH_KEY_RESPONSE_LENGTH;
 import static com.impala.applet.Constants.CERT_MESSAGE_LENGTH;
 import static com.impala.applet.Constants.CERT_VERSION;
+import static com.impala.applet.Constants.CERT_VERSION_P384;
 import static com.impala.applet.Constants.CURRENCY_LENGTH;
 import static com.impala.applet.Constants.DOMAIN_TAG_LENGTH;
 import static com.impala.applet.Constants.ED25519_PUB_KEY_LENGTH;
@@ -31,6 +38,7 @@ import static com.impala.applet.Constants.ED25519_SIG_LENGTH;
 import static com.impala.applet.Constants.HASH_LENGTH;
 import static com.impala.applet.Constants.INS_CHANGE_USER_PIN;
 import static com.impala.applet.Constants.INS_GET_ACCOUNT_ID;
+import static com.impala.applet.Constants.INS_GET_AUTH_KEY;
 import static com.impala.applet.Constants.INS_GET_BALANCE;
 import static com.impala.applet.Constants.INS_GET_EC_PUB_KEY;
 import static com.impala.applet.Constants.INS_GET_FULL_NAME;
@@ -53,6 +61,7 @@ import static com.impala.applet.Constants.INS_SET_FULL_NAME;
 import static com.impala.applet.Constants.INS_SET_GENDER;
 import static com.impala.applet.Constants.INS_SET_SIGN_IN_POLICY;
 import static com.impala.applet.Constants.INS_SIGN_AUTH;
+import static com.impala.applet.Constants.INS_SIGN_AUTH_384;
 import static com.impala.applet.Constants.INS_SIGN_SEP10;
 import static com.impala.applet.Constants.INS_SIGN_TRANSFER_V2;
 import static com.impala.applet.Constants.INS_UPDATE_USER_PIN;
@@ -60,11 +69,18 @@ import static com.impala.applet.Constants.INS_VERIFY_PIN;
 import static com.impala.applet.Constants.INS_VERIFY_TRANSFER_V2;
 import static com.impala.applet.Constants.INT32_LENGTH;
 import static com.impala.applet.Constants.INT64_LENGTH;
+import static com.impala.applet.Constants.ISSUER_ALG_NONE;
+import static com.impala.applet.Constants.ISSUER_ALG_P256;
+import static com.impala.applet.Constants.ISSUER_ALG_P384;
 import static com.impala.applet.Constants.LAST_TRANSFER_LENGTH;
 import static com.impala.applet.Constants.MAX_COUNTER_JUMP;
 import static com.impala.applet.Constants.MAX_SIG_LENGTH;
+import static com.impala.applet.Constants.MAX_SIG_LENGTH_384;
 import static com.impala.applet.Constants.MIN_DER_SIG_LENGTH;
 import static com.impala.applet.Constants.NETWORK_ID_LENGTH;
+import static com.impala.applet.Constants.P1_AUTH_KEY_KEY;
+import static com.impala.applet.Constants.P1_AUTH_KEY_PROOF;
+import static com.impala.applet.Constants.P1_PERSONALIZATION_WIDE;
 import static com.impala.applet.Constants.P1_PERSONALIZE_CERTIFICATE;
 import static com.impala.applet.Constants.P1_PERSONALIZE_IDENTITY;
 import static com.impala.applet.Constants.P1_PERSONALIZE_ISSUER_KEY;
@@ -72,15 +88,18 @@ import static com.impala.applet.Constants.P1_SEP10_BEGIN;
 import static com.impala.applet.Constants.P1_SEP10_CONTINUE;
 import static com.impala.applet.Constants.P1_SEP10_FINISH;
 import static com.impala.applet.Constants.P1_SIGN_AUTH_PIN_PROOF;
+import static com.impala.applet.Constants.P1_SIGN_AUTH_PLAIN;
 import static com.impala.applet.Constants.P1_SIGN_IN_PIN_OFF;
 import static com.impala.applet.Constants.P1_SIGN_IN_PIN_ON;
 import static com.impala.applet.Constants.P2_MASTER_PIN;
+import static com.impala.applet.Constants.P384_PUB_KEY_LENGTH;
 import static com.impala.applet.Constants.P2_USER_PIN;
 import static com.impala.applet.Constants.PERSONALIZATION_LENGTH;
 import static com.impala.applet.Constants.PERSONALIZATION_STATE_BLANK;
 import static com.impala.applet.Constants.PERSONALIZATION_STATE_INITIALIZED;
 import static com.impala.applet.Constants.PERSONALIZATION_STATE_PERSONALIZED;
 import static com.impala.applet.Constants.PERSONALIZATION_STATE_TERMINATED;
+import static com.impala.applet.Constants.PERSONALIZATION_WIDE_LENGTH;
 import static com.impala.applet.Constants.PERSONALIZE_IDENTITY_LENGTH;
 import static com.impala.applet.Constants.PERSONALIZE_STAGE_LENGTH;
 import static com.impala.applet.Constants.PFLAG_INITIALIZED;
@@ -92,6 +111,7 @@ import static com.impala.applet.Constants.PFLAG_SCP03_KEYS_DEFAULT;
 import static com.impala.applet.Constants.PFLAG_STELLAR_KEY;
 import static com.impala.applet.Constants.PFLAG_TERMINATED;
 import static com.impala.applet.Constants.PROGRAM_BLOCK_LENGTH;
+import static com.impala.applet.Constants.PROGRAM_BLOCK_LENGTH_P384;
 import static com.impala.applet.Constants.PROGRAM_ID_LENGTH;
 import static com.impala.applet.Constants.PUB_KEY_LENGTH;
 import static com.impala.applet.Constants.RECEIVE_STATE_LENGTH;
@@ -103,6 +123,7 @@ import static com.impala.applet.Constants.SKEY_PROOF_MESSAGE_LENGTH;
 import static com.impala.applet.Constants.SKEY_PROOF_VERSION;
 import static com.impala.applet.Constants.STELLAR_KEY_RESPONSE_LENGTH;
 import static com.impala.applet.Constants.SW_ERROR_ALREADY_PERSONALIZED;
+import static com.impala.applet.Constants.SW_ERROR_AUTH_KEY_MISSING;
 import static com.impala.applet.Constants.SW_ERROR_CRYPTO_EXCEPTION;
 import static com.impala.applet.Constants.SW_ERROR_DEFAULT_SCP03_KEYS;
 import static com.impala.applet.Constants.SW_ERROR_INVALID_AES_KEY;
@@ -118,9 +139,11 @@ import static com.impala.applet.Constants.SW_ERROR_ZERO_AMOUNT;
 import static com.impala.applet.Constants.TAG_LENGTH_LENGTH;
 import static com.impala.applet.Constants.TRANSFER_PROTOCOL_VERSION;
 import static com.impala.applet.Constants.TRANSFER_RESPONSE_LENGTH;
+import static com.impala.applet.Constants.TRANSFER_RESPONSE_LENGTH_P384;
 import static com.impala.applet.Constants.USER_VERIFICATION_FORMAT;
 import static com.impala.applet.Constants.USER_VERIFICATION_LENGTH;
 import static com.impala.applet.Constants.UUID_LENGTH;
+import static com.impala.applet.Constants.UV_POLICY_AUTH_KEY;
 import static com.impala.applet.Constants.UV_POLICY_PIN_PROVISIONED;
 import static com.impala.applet.Constants.UV_POLICY_SIGN_IN_PIN;
 import static com.impala.applet.Constants.UV_POLICY_SIGN_IN_PIN_FIXED;
@@ -129,8 +152,9 @@ import static com.impala.applet.Constants.XFER_MESSAGE_LENGTH;
 import static com.impala.applet.Constants.ZERO;
 
 /**
- * Main JavaCard applet for the Impala payment card (applet 0.4: transfer
- * protocol v1, the Stellar key and cardholder verification for sign-in).
+ * Main JavaCard applet for the Impala payment card (applet 0.5: transfer
+ * protocol v1, the Stellar key, cardholder verification for sign-in, and the
+ * P-384 authentication key and issuer).
  *
  * <p>Handles APDU commands for account management, PIN verification, the
  * issuer-certified offline transfer protocol (SIGN_TRANSFER_V2 /
@@ -157,6 +181,16 @@ import static com.impala.applet.Constants.ZERO;
  * since the applet was selected. A card can require that before it signs in
  * at all, and SIGN_AUTH can state it in what it signs: the PIN proof, a
  * message under its own tag that the applet signs in no other state.</p>
+ *
+ * <p>P-384 (docs/pqc-p384.md) is optional per platform and asked for once, at
+ * install. A card that has it holds a second EC key, the authentication key:
+ * generated at INITIALIZE, it signs the SIGN_AUTH messages (SIGN_AUTH_384),
+ * once at personalization the proof message that binds it to the card, and
+ * one fixed self-test message that never leaves the card. It never signs a
+ * transfer or a value chosen by the host alone. Such a card also accepts a
+ * P-384 issuer key, whose certificates carry version 0x02 and are verified
+ * with ECDSA/SHA-384; the certified key and every transfer signature stay
+ * P-256. A card without P-384 behaves exactly like applet 0.4.</p>
  */
 public class ImpalaApplet extends Applet {
     // --- Status word constants for APDU error responses (applet-local names;
@@ -233,6 +267,16 @@ public class ImpalaApplet extends Applet {
             (byte) 0x4C, (byte) 0x41, (byte) 0x2D, (byte) 0x53, // "LA-S"
             (byte) 0x4B, (byte) 0x45, (byte) 0x59, (byte) 0x3A  // "KEY:"
     };
+    // ASCII "IMPALA-AKEY:" — the two cross-signatures that bind the card's P-256
+    // key and its P-384 authentication key to each other, to the account and
+    // to the card (docs/pqc-p384.md, section 4.3):
+    //   AKEY_DOMAIN_TAG || 0x01 || accountId(16) || cardId(16) || authPub(97), ECDSA/SHA-256 by the P-256 key
+    //   AKEY_DOMAIN_TAG || 0x02 || accountId(16) || cardId(16) || ecPub(65), ECDSA/SHA-384 by the authentication key
+    private static final byte[] AKEY_DOMAIN_TAG = {
+            (byte) 0x49, (byte) 0x4D, (byte) 0x50, (byte) 0x41, // "IMPA"
+            (byte) 0x4C, (byte) 0x41, (byte) 0x2D, (byte) 0x41, // "LA-A"
+            (byte) 0x4B, (byte) 0x45, (byte) 0x59, (byte) 0x3A  // "KEY:"
+    };
     // The EnvelopeType a Stellar transaction signature covers: ENVELOPE_TYPE_TX = 2.
     private static final byte[] ENVELOPE_TYPE_TX = {
             (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x02
@@ -243,9 +287,17 @@ public class ImpalaApplet extends Applet {
     private static final short SEP10_STAGE_LENGTH = (short) (NETWORK_ID_LENGTH + SEP10_MAX_TX_LENGTH);
     private static final short SEP10_STATE_ACTIVE = 0;
     private static final short SEP10_STATE_LENGTH = 1;
-    // Where the proof signature is produced in the scratchpad during PERSONALIZE
-    // part C (the SKEY message occupies the first 110 bytes).
+    // Where a signature is produced in the scratchpad when its message is there
+    // too: the Stellar key's proof in PERSONALIZE part C (the SKEY message
+    // occupies the first 110 bytes) and every signature of the P-384 key (a
+    // message of at most 110 bytes, a signature of at most 104: 232 of 255).
     private static final short OFFSET_PROOF_SCRATCH = 128;
+    // The header shared by the SKEY and AKEY messages: tag(12) ‖ version(1) ‖ accountId(16) ‖ cardId(16).
+    private static final short KEY_MESSAGE_HEADER_LENGTH = 45;
+    // stageState bits: part A received, part B received, the staged issuer key is P-384.
+    private static final byte STAGE_IDENTITY = (byte) 0x01;
+    private static final byte STAGE_ISSUER_KEY = (byte) 0x02;
+    private static final byte STAGE_ISSUER_P384 = (byte) 0x04;
     private static final short MIN_AUTH_CHALLENGE_LENGTH = 8;
     private static final short MAX_AUTH_CHALLENGE_LENGTH = 64;
 
@@ -253,7 +305,7 @@ public class ImpalaApplet extends Applet {
     // [TAG_INSTALL_PROVISIONING][flags]
     //   [ENC(16) | MAC(16) | DEK(16)      if flags & FLAG_INSTALL_KEYS]
     //   [masterPIN(8) | userPIN(4)        if flags & FLAG_INSTALL_PINS]
-    //   [programId(16) | issuerPubKey(65) if flags & FLAG_INSTALL_PROGRAM (requires FLAG_INSTALL_KEYS)]
+    //   [programId(16) | issuerPubKey(65, or 97 for a P-384 issuer) if flags & FLAG_INSTALL_PROGRAM (requires FLAG_INSTALL_KEYS)]
     // FLAG_INSTALL_SIGN_IN_PIN carries no data: it fixes the sign-in policy.
     private static final byte TAG_INSTALL_PROVISIONING = (byte) 0x01;
     private static final byte FLAG_INSTALL_ENFORCE = (byte) 0x01;
@@ -290,6 +342,7 @@ public class ImpalaApplet extends Applet {
     private RandomData randomData;     // Secure RNG for card ID and SCP03 challenges
     private Signature signer;          // ECDSA-SHA256 signing with card key
     private Signature verifier;        // ECDSA-SHA256 verification (issuer key, sender key)
+    private Signature ecdsa384;        // ECDSA-SHA384, signing and verifying; null: no P-384 on this platform
 
     // --- Card lifecycle state ---
     private boolean initialized;       // True after INS_INITIALIZE generates keys
@@ -306,9 +359,11 @@ public class ImpalaApplet extends Applet {
 
     // --- Program / issuer trust root (immutable once personalized) ---
     private byte[] programId;          // 16-byte issuer-allocated program id
-    private ECPublicKey issuerPubKey;  // program (issuer) public key — THE receive-side trust root
-    private boolean programBound;      // programId + issuerPubKey set (install flag 0x08 or PERSONALIZE part C)
-    private byte[] cardCert;           // 72-byte slot: issuer's DER signature over this card's CERT message
+    private ECPublicKey issuerPubKey;  // P-256 program (issuer) public key — THE receive-side trust root when issuerAlg is P-256
+    private ECPublicKey issuerPubKey384; // the same for a P-384 issuer; meaningful ONLY while issuerAlg is P-384 (see personalizeIssuerKey)
+    private byte issuerAlg;            // ISSUER_ALG_*: which of the two is the trust root; set in the write that sets programBound
+    private boolean programBound;      // programId + issuer key set (install flag 0x08 or PERSONALIZE part C)
+    private byte[] cardCert;           // 104-byte slot: issuer's DER signature over this card's CERT message (72 used under a P-256 issuer)
 
     // --- Send-side idempotency record ---
     private byte[] lastSentSignable;   // 60 bytes; [0..8) is the send sequence; sender all-zero == never sent
@@ -322,6 +377,13 @@ public class ImpalaApplet extends Applet {
     private Ed25519 stellarKey;              // null: this build or platform has no Ed25519 engine (legacy card)
     private byte[] stellarBindingSig;        // 72-byte slot: the P-256 key's DER signature over SKEY message 0x01
     private byte[] stellarProofSig;          // 64 bytes: the Stellar key's signature over SKEY message 0x02
+
+    // --- P-384 authentication key (docs/pqc-p384.md; all null on a platform without P-384) ---
+    private KeyPair authKeyPair;             // the key objects, built at install; generated at INITIALIZE
+    private ECPrivateKey authPrivateKey;     // null until INITIALIZE generated and self-tested the key
+    private ECPublicKey authPublicKey;       // null: this card has no authentication key
+    private byte[] authBindingSig;           // 72-byte slot: the P-256 key's DER signature over AKEY message 0x01
+    private byte[] authProofSig;             // 104-byte slot: the authentication key's DER signature over AKEY message 0x02
 
     // --- Cardholder data ---
     private byte[] fullName;
@@ -351,8 +413,8 @@ public class ImpalaApplet extends Applet {
     private byte[] tempBalance;        // Overflow-checked credit computed BEFORE the transaction
     private byte[] hashBuffer;         // SHA-256 output
     private ECPublicKey tempPubKey;    // Reusable EC public key for transfer / certificate verification
-    private byte[] personalizeStage;   // PERSONALIZE parts A(40)@0 and B(65)@40, staged across APDUs (CLEAR_ON_DESELECT)
-    private byte[] stageState;         // bit0 = part A received, bit1 = part B received (CLEAR_ON_DESELECT)
+    private byte[] personalizeStage;   // PERSONALIZE parts A(40)@0 and B(65 or 97)@40, staged across APDUs (CLEAR_ON_DESELECT)
+    private byte[] stageState;         // STAGE_* bits: part A received, part B received, B is a P-384 key (CLEAR_ON_DESELECT)
     private byte[] verifyStage;        // 1 after a successful VERIFY_TRANSFER_V2 P1=0x00 (CLEAR_ON_DESELECT)
     private byte[] sep10Stage;         // SIGN_SEP10: networkId(32) ‖ transaction, staged across APDUs (CLEAR_ON_DESELECT)
     private short[] sep10State;        // SIGN_SEP10: [0] staged flag, [1] staged transaction length (CLEAR_ON_DESELECT)
@@ -388,8 +450,9 @@ public class ImpalaApplet extends Applet {
 
         programId = new byte[PROGRAM_ID_LENGTH];
         issuerPubKey = SecP256r1.newPubKey();
+        issuerAlg = ISSUER_ALG_NONE;
         programBound = false;
-        cardCert = new byte[MAX_SIG_LENGTH];
+        cardCert = new byte[MAX_SIG_LENGTH_384];
 
         lastSentSignable = new byte[SIGNABLE_LENGTH];
         lastSentSig = new byte[MAX_SIG_LENGTH];
@@ -452,6 +515,27 @@ public class ImpalaApplet extends Applet {
             }
         }
 
+        // P-384 is optional in the same way, and asked for after the Stellar
+        // key: a card that had room for everything applet 0.4 allocates keeps
+        // all of it, and running out here can only cost P-384. The platform is
+        // asked for the signature algorithm and for 384-bit EC key objects;
+        // one refusal (or no memory for them) and the card has neither an
+        // authentication key nor P-384 issuer support, and is an applet 0.4
+        // card in every other respect. `ecdsa384` is the marker and is set
+        // last, so a partial allocation is never mistaken for support.
+        try {
+            Signature p384 = Signature.getInstance(Signature.ALG_ECDSA_SHA_384, false);
+            authKeyPair = SecP384r1.newKeyPair();
+            issuerPubKey384 = SecP384r1.newPubKey();
+            authBindingSig = new byte[MAX_SIG_LENGTH];
+            authProofSig = new byte[MAX_SIG_LENGTH_384];
+            ecdsa384 = p384;
+        } catch (CryptoException e) {
+            ecdsa384 = null;
+        } catch (SystemException e) {
+            ecdsa384 = null;
+        }
+
         // Install parameters may override the SCP03 keys / PINs, bind the program
         // and enable the provisioning gate. Throws on malformed input, failing the
         // install cleanly before register() — never with partially-applied state.
@@ -504,20 +588,20 @@ public class ImpalaApplet extends Applet {
      *       INS_GET_FULL_NAME (0x20), INS_GET_GENDER (0x21), INS_GET_USER_DATA (0x1E),
      *       INS_GET_PERSONALIZATION (0x34), INS_GET_RECEIVE_STATE (0x35),
      *       INS_GET_LAST_TRANSFER (0x36), INS_GET_STELLAR_KEY (0x37, 0x623C without a
-     *       Stellar key), INS_GET_USER_VERIFICATION (0x39) — readable in every
-     *       state, TERMINATED included</li>
+     *       Stellar key), INS_GET_USER_VERIFICATION (0x39), INS_GET_AUTH_KEY (0x3C,
+     *       0x623D without a P-384 key) — readable in every state, TERMINATED included</li>
      *   <li><b>Card must not be terminated:</b>
      *       INS_INITIALIZE (0x2C), INS_VERIFY_PIN (0x18), INS_SET_FULL_NAME (0x1F),
-     *       INS_SET_GENDER (0x22), INS_SIGN_AUTH (0x25), INS_SIGN_SEP10 (0x38),
+     *       INS_SET_GENDER (0x22), INS_SIGN_AUTH (0x25), INS_SIGN_AUTH_384 (0x3D), INS_SIGN_SEP10 (0x38),
      *       INS_SIGN_TRANSFER_V2 (0x30), INS_VERIFY_TRANSFER_V2 (0x31),
      *       INS_UPDATE_USER_PIN (0x19), INS_IS_CARD_ALIVE (0x2E), INS_SET_SIGN_IN_POLICY (0x3A),
      *       INS_CHANGE_USER_PIN (0x3B), and every SCP03 command</li>
      *   <li><b>Card must be personalized (0x6234 otherwise):</b>
-     *       INS_SIGN_AUTH, INS_SIGN_SEP10, INS_SIGN_TRANSFER_V2, INS_VERIFY_TRANSFER_V2</li>
+     *       INS_SIGN_AUTH, INS_SIGN_AUTH_384, INS_SIGN_SEP10, INS_SIGN_TRANSFER_V2, INS_VERIFY_TRANSFER_V2</li>
      *   <li><b>CLA 0x00 only (0x6E00 when secured):</b>
      *       INS_SIGN_TRANSFER_V2, INS_VERIFY_TRANSFER_V2, INS_GET_PERSONALIZATION,
-     *       INS_GET_LAST_TRANSFER, INS_GET_STELLAR_KEY, INS_SIGN_SEP10 — their payloads
-     *       do not fit the SCP03 wrap</li>
+     *       INS_GET_LAST_TRANSFER, INS_GET_STELLAR_KEY, INS_SIGN_SEP10, INS_GET_AUTH_KEY — their
+     *       payloads do not fit the SCP03 wrap</li>
      *   <li><b>Master PIN required:</b>
      *       INS_UPDATE_USER_PIN (0x19) — masterPIN.isValidated()</li>
      *   <li><b>User PIN required (or PIN-less within limits):</b>
@@ -530,15 +614,15 @@ public class ImpalaApplet extends Applet {
      *       PERSONALIZE / TERMINATE (and PROVISION_PIN under ENFORCE) are refused
      *       over the GP default keys (0x6236)</li>
      *   <li><b>Provisioning gate (install-time FLAG_INSTALL_ENFORCE):</b>
-     *       INS_SIGN_TRANSFER_V2 (0x30), INS_SIGN_AUTH (0x25), INS_SIGN_SEP10 (0x38)
-     *       answer 0x6985 until a user PIN has been provisioned</li>
+     *       INS_SIGN_TRANSFER_V2 (0x30), INS_SIGN_AUTH (0x25), INS_SIGN_AUTH_384 (0x3D),
+     *       INS_SIGN_SEP10 (0x38) answer 0x6985 until a user PIN has been provisioned</li>
      *   <li><b>User PIN verified in this session (0x6690; 0x6985 when no user
      *       PIN was provisioned):</b> INS_SET_SIGN_IN_POLICY, INS_CHANGE_USER_PIN,
-     *       INS_SIGN_AUTH with P1=0x01 (the PIN proof), and, on a card whose
-     *       sign-in policy requires the PIN, INS_SIGN_AUTH and INS_SIGN_SEP10 in
-     *       every form</li>
+     *       INS_SIGN_AUTH and INS_SIGN_AUTH_384 with P1=0x01 (the PIN proof), and,
+     *       on a card whose sign-in policy requires the PIN, INS_SIGN_AUTH,
+     *       INS_SIGN_AUTH_384 and INS_SIGN_SEP10 in every form</li>
      *   <li><b>No PIN unless the sign-in policy asks for one:</b>
-     *       INS_SIGN_AUTH (plain), INS_SIGN_SEP10 — the Stellar key signs only
+     *       INS_SIGN_AUTH and INS_SIGN_AUTH_384 (plain), INS_SIGN_SEP10 — the Stellar key signs only
      *       what the card's own parser accepts as a SEP-10 challenge for its
      *       key; see {@link Sep10}</li>
      * </ul>
@@ -664,6 +748,7 @@ public class ImpalaApplet extends Applet {
 
                         createECKeypair();
                         createStellarKey();
+                        createAuthKey();
 
                         initialized = true;
                     } else {
@@ -710,7 +795,52 @@ public class ImpalaApplet extends Applet {
                     } else {
                         failIfSignInPinMissing();
                     }
-                    signAuth(apdu, buffer, dataLength, pinProof);
+                    signAuth(apdu, buffer, dataLength, pinProof, false);
+                    break;
+                }
+                case INS_SIGN_AUTH_384: {
+                    // SIGN_AUTH with the P-384 key: the same guards, the same two
+                    // messages. P1 is checked here (SIGN_AUTH cannot: applets
+                    // before 0.4 ignored it), so an unknown form is never signed
+                    // as the plain one.
+                    failIfCardIsTerminated();
+                    failIfProvisioningRequired();
+                    failIfNotPersonalized();
+                    failIfNoAuthKey();
+                    byte form = buffer[ISO7816.OFFSET_P1];
+                    if (form == P1_SIGN_AUTH_PIN_PROOF) {
+                        failIfUserPinNotVerified();
+                    } else if (form == P1_SIGN_AUTH_PLAIN) {
+                        failIfSignInPinMissing();
+                    } else {
+                        ISOException.throwIt(ISO7816.SW_INCORRECT_P1P2);  // 0x6A86
+                    }
+                    signAuth(apdu, buffer, dataLength, form == P1_SIGN_AUTH_PIN_PROOF, true);
+                    break;
+                }
+                case INS_GET_AUTH_KEY: {
+                    failIfSecured();
+                    failIfNoAuthKey();
+                    // The two slots mean something only once PERSONALIZE part C has
+                    // committed (see signAuthBinding); until then both read as zero.
+                    if (buffer[ISO7816.OFFSET_P1] == P1_AUTH_KEY_KEY) {
+                        Util.arrayFillNonAtomic(scratchpad, ZERO, AUTH_KEY_RESPONSE_LENGTH, (byte) 0);
+                        scratchpad[0] = AUTH_KEY_FORMAT;
+                        authPublicKey.getW(scratchpad, (short) 1);
+                        if (personalized) {
+                            Util.arrayCopyNonAtomic(authBindingSig, ZERO, scratchpad,
+                                    (short) (1 + P384_PUB_KEY_LENGTH), MAX_SIG_LENGTH);
+                        }
+                        sendBytes(apdu, scratchpad, ZERO, AUTH_KEY_RESPONSE_LENGTH);
+                    } else if (buffer[ISO7816.OFFSET_P1] == P1_AUTH_KEY_PROOF) {
+                        Util.arrayFillNonAtomic(scratchpad, ZERO, MAX_SIG_LENGTH_384, (byte) 0);
+                        if (personalized) {
+                            Util.arrayCopyNonAtomic(authProofSig, ZERO, scratchpad, ZERO, MAX_SIG_LENGTH_384);
+                        }
+                        sendBytes(apdu, scratchpad, ZERO, MAX_SIG_LENGTH_384);
+                    } else {
+                        ISOException.throwIt(ISO7816.SW_INCORRECT_P1P2);  // 0x6A86
+                    }
                     break;
                 }
                 case INS_SIGN_TRANSFER_V2: {
@@ -722,19 +852,19 @@ public class ImpalaApplet extends Applet {
                         ISOException.throwIt(SW_ERROR_WRONG_SIGNABLE_LENGTH); // 0x6226
                     }
                     // Idempotent retry: a byte-identical signable to the last committed
-                    // debit replays the identical 209 bytes — no PIN check, no debit,
+                    // debit replays the identical response — no PIN check, no debit,
                     // no PIN-less budget burn (torn-response recovery).
                     if (!isAllZero(lastSentSignable, TransactionParser.OFFSET_SENDER, UUID_LENGTH)
                             && Util.arrayCompare(buffer, OFFSET_SIGNABLE,
                                     lastSentSignable, ZERO, SIGNABLE_LENGTH) == 0) {
                         buildTransferResponse(lastSentSig);
-                        sendBytes(apdu, scratchpad, ZERO, TRANSFER_RESPONSE_LENGTH);
+                        sendBytes(apdu, scratchpad, ZERO, transferResponseLength());
                         break;
                     }
                     boolean pinless = isPINlessEligible(buffer);
                     if (pinless || validatePIN(buffer, ISO7816.OFFSET_CDATA, USER_PIN_LENGTH)) {
                         signTransferV2(buffer, pinless);
-                        sendBytes(apdu, scratchpad, ZERO, TRANSFER_RESPONSE_LENGTH);
+                        sendBytes(apdu, scratchpad, ZERO, transferResponseLength());
                     }
                     break;
                 }
@@ -747,7 +877,12 @@ public class ImpalaApplet extends Applet {
                 }
                 case INS_GET_PERSONALIZATION: {
                     failIfSecured();
-                    Util.arrayFillNonAtomic(scratchpad, ZERO, PERSONALIZATION_LENGTH, (byte) 0);
+                    // P1 0x02 asks for the wide layout, which has room for a P-384
+                    // issuer. Every other P1 is the legacy 159 bytes (applets
+                    // before 0.5 ignored P1), in which a P-384 issuer's key and
+                    // certificate do not fit and read as zero.
+                    boolean wide = buffer[ISO7816.OFFSET_P1] == P1_PERSONALIZATION_WIDE;
+                    Util.arrayFillNonAtomic(scratchpad, ZERO, PERSONALIZATION_WIDE_LENGTH, (byte) 0);
                     scratchpad[0] = terminated ? PERSONALIZATION_STATE_TERMINATED
                             : personalized ? PERSONALIZATION_STATE_PERSONALIZED
                             : initialized ? PERSONALIZATION_STATE_INITIALIZED
@@ -755,10 +890,24 @@ public class ImpalaApplet extends Applet {
                     scratchpad[1] = personalizationFlags();
                     Util.arrayCopyNonAtomic(programId, ZERO, scratchpad, (short) 2, PROGRAM_ID_LENGTH);
                     Util.arrayCopyNonAtomic(currency, ZERO, scratchpad, (short) 18, CURRENCY_LENGTH);
-                    if (issuerPubKey.isInitialized()) {
+                    if (wide) {
+                        scratchpad[22] = issuerAlg;
+                        if (issuerAlg == ISSUER_ALG_P384) {
+                            issuerPubKey384.getW(scratchpad, (short) 23);
+                        } else if (issuerAlg == ISSUER_ALG_P256) {
+                            issuerPubKey.getW(scratchpad, (short) 23);
+                        }
+                        Util.arrayCopyNonAtomic(cardCert, ZERO, scratchpad,
+                                (short) (23 + P384_PUB_KEY_LENGTH), MAX_SIG_LENGTH_384);
+                        sendBytes(apdu, scratchpad, ZERO, PERSONALIZATION_WIDE_LENGTH);
+                        break;
+                    }
+                    if (issuerAlg == ISSUER_ALG_P256) {
                         issuerPubKey.getW(scratchpad, (short) 22);
                     }
-                    Util.arrayCopyNonAtomic(cardCert, ZERO, scratchpad, (short) 87, MAX_SIG_LENGTH);
+                    if (issuerAlg != ISSUER_ALG_P384) {
+                        Util.arrayCopyNonAtomic(cardCert, ZERO, scratchpad, (short) 87, MAX_SIG_LENGTH);
+                    }
                     sendBytes(apdu, scratchpad, ZERO, PERSONALIZATION_LENGTH);
                     break;
                 }
@@ -966,6 +1115,9 @@ public class ImpalaApplet extends Applet {
         if (pinProvisioned) {
             f |= UV_POLICY_PIN_PROVISIONED;
         }
+        if (authPublicKey != null) {
+            f |= UV_POLICY_AUTH_KEY;
+        }
         return f;
     }
 
@@ -980,6 +1132,20 @@ public class ImpalaApplet extends Applet {
     private void failIfNoStellarKey() {
         if (stellarKey == null || !stellarKey.hasPublicKey()) {
             ISOException.throwIt(SW_ERROR_STELLAR_KEY_MISSING);
+        }
+    }
+
+    /** Throws 0x623D on a card without a P-384 authentication key (a platform without P-384, or before INITIALIZE). */
+    private void failIfNoAuthKey() {
+        if (authPublicKey == null) {
+            ISOException.throwIt(SW_ERROR_AUTH_KEY_MISSING);
+        }
+    }
+
+    /** Throws 0x623D on a platform without P-384: it cannot take a P-384 issuer key. */
+    private void failIfNoP384() {
+        if (ecdsa384 == null) {
+            ISOException.throwIt(SW_ERROR_AUTH_KEY_MISSING);
         }
     }
 
@@ -1058,7 +1224,8 @@ public class ImpalaApplet extends Applet {
     /**
      * Applies the provisioning TLV from the applet data field:
      * [0x01][flags] [ENC|MAC|DEK if flags&amp;0x02] [masterPIN|userPIN if flags&amp;0x04]
-     * [programId(16)|issuerPubKey(65) if flags&amp;0x08].
+     * [programId(16)|issuerPubKey(65 or 97) if flags&amp;0x08]. A 97-byte issuer key
+     * is a P-384 one and needs P-384 on the platform (0x623D without it).
      * FLAG_INSTALL_SIGN_IN_PIN (0x10, no data) makes every sign-in need the user
      * PIN verified, for the life of the card.
      * FLAG_INSTALL_ENFORCE (0x01) gates SIGN_TRANSFER_V2 and SIGN_AUTH with 0x6985
@@ -1087,8 +1254,16 @@ public class ImpalaApplet extends Applet {
         if ((flags & FLAG_INSTALL_PINS) != 0) {
             expectedLength += INSTALL_PIN_BLOCK_LENGTH;
         }
+        // The program block is the last one and comes in two sizes: its
+        // length says whether the issuer key is P-256 (65) or P-384 (97).
+        boolean programP384 = false;
         if ((flags & FLAG_INSTALL_PROGRAM) != 0) {
-            expectedLength += PROGRAM_BLOCK_LENGTH;
+            if (length == (short) (expectedLength + PROGRAM_BLOCK_LENGTH_P384)) {
+                programP384 = true;
+                expectedLength += PROGRAM_BLOCK_LENGTH_P384;
+            } else {
+                expectedLength += PROGRAM_BLOCK_LENGTH;
+            }
         }
         if (length != expectedLength) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
@@ -1120,6 +1295,9 @@ public class ImpalaApplet extends Applet {
                     || bArray[(short) (programOffset + PROGRAM_ID_LENGTH)] != (byte) 0x04) {
                 ISOException.throwIt(ISO7816.SW_WRONG_DATA);
             }
+            if (programP384) {
+                failIfNoP384(); // 0x623D: this card cannot verify under a P-384 issuer
+            }
         }
 
         // All validation passed — apply
@@ -1143,7 +1321,13 @@ public class ImpalaApplet extends Applet {
         }
         if (programOffset >= 0) {
             // A CryptoException here (invalid point) propagates = clean install failure
-            issuerPubKey.setW(bArray, (short) (programOffset + PROGRAM_ID_LENGTH), PUB_KEY_LENGTH);
+            if (programP384) {
+                issuerPubKey384.setW(bArray, (short) (programOffset + PROGRAM_ID_LENGTH), P384_PUB_KEY_LENGTH);
+                issuerAlg = ISSUER_ALG_P384;
+            } else {
+                issuerPubKey.setW(bArray, (short) (programOffset + PROGRAM_ID_LENGTH), PUB_KEY_LENGTH);
+                issuerAlg = ISSUER_ALG_P256;
+            }
             Util.arrayCopyNonAtomic(bArray, programOffset, programId, ZERO, PROGRAM_ID_LENGTH);
             programBound = true;
         }
@@ -1240,12 +1424,15 @@ public class ImpalaApplet extends Applet {
      * PERSONALIZE (CLA 0x84, INS 0x72): three C-DEC-protected parts.
      * <ul>
      *   <li>P1=0x01 A identity: accountId(16) ‖ currency(4) ‖ programId(16) ‖ initialReceiveCounter(4)</li>
-     *   <li>P1=0x02 B issuer key: issuerPubKey(65) — omitted when program-bound at install</li>
-     *   <li>P1=0x03 C certificate: DER ECDSA signature (8..72) over the CERT message,
-     *       verified under the issuer key; commits everything in one transaction with
-     *       {@code personalized} as the last write. A card with a Stellar key first
-     *       makes its two cross-signatures over the identity being committed
-     *       (see signStellarBinding)</li>
+     *   <li>P1=0x02 B issuer key: issuerPubKey, 65 bytes (P-256) or 97 (P-384, 0x623D on a
+     *       platform without it) — omitted when program-bound at install</li>
+     *   <li>P1=0x03 C certificate: DER ECDSA signature over the CERT message, verified
+     *       under the issuer key: 8..72 bytes over version 0x01 with SHA-256 for a P-256
+     *       issuer, 8..104 bytes over version 0x02 with SHA-384 for a P-384 one; commits
+     *       everything in one transaction with {@code personalized} as the last write. A
+     *       card with a Stellar key, and one with an authentication key, first makes that
+     *       key's two cross-signatures over the identity being committed (see
+     *       signStellarBinding, signAuthBinding)</li>
      * </ul>
      * Any failure of a part clears the stage: the ceremony restarts from part A.
      */
@@ -1301,7 +1488,7 @@ public class ImpalaApplet extends Applet {
             ISOException.throwIt(SW_ERROR_PROGRAM_ALREADY_BOUND);
         }
         Util.arrayCopyNonAtomic(buffer, d, personalizeStage, ZERO, PERSONALIZE_IDENTITY_LENGTH);
-        stageState[0] = (byte) 0x01;
+        stageState[0] = STAGE_IDENTITY;
     }
 
     /** PERSONALIZE part B: stages the issuer public key (only for cards not bound at install). */
@@ -1311,47 +1498,81 @@ public class ImpalaApplet extends Applet {
         if (programBound) {
             ISOException.throwIt(SW_ERROR_PROGRAM_ALREADY_BOUND);
         }
-        if ((stageState[0] & 0x01) == 0) {
+        if ((stageState[0] & STAGE_IDENTITY) == 0) {
             ISOException.throwIt(SW_ERROR_PERSONALIZE_SEQUENCE);
         }
-        if (dataLength != PUB_KEY_LENGTH) {
+        if (dataLength != PUB_KEY_LENGTH && dataLength != P384_PUB_KEY_LENGTH) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+        }
+        boolean p384 = dataLength == P384_PUB_KEY_LENGTH;
+        if (p384) {
+            failIfNoP384();                                                // 0x623D
         }
         if (buffer[ISO7816.OFFSET_CDATA] != (byte) 0x04) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
-        tempPubKey.setW(buffer, ISO7816.OFFSET_CDATA, PUB_KEY_LENGTH); // CryptoException -> 0x6683
+        if (p384) {
+            // The P-384 issuer key object doubles as the place a staged key is
+            // checked and verified against: it is read as the trust root only
+            // while issuerAlg says P-384, which is written with programBound,
+            // and part B never runs on a bound card. Until then its content is
+            // whatever the last ceremony staged, and nothing uses it.
+            issuerPubKey384.setW(buffer, ISO7816.OFFSET_CDATA, P384_PUB_KEY_LENGTH); // CryptoException -> 0x6683
+        } else {
+            tempPubKey.setW(buffer, ISO7816.OFFSET_CDATA, PUB_KEY_LENGTH); // CryptoException -> 0x6683
+        }
         Util.arrayCopyNonAtomic(buffer, ISO7816.OFFSET_CDATA, personalizeStage,
-                PERSONALIZE_IDENTITY_LENGTH, PUB_KEY_LENGTH);
-        stageState[0] |= (byte) 0x02;
+                PERSONALIZE_IDENTITY_LENGTH, dataLength);
+        // A repeated part B replaces the staged key, and its kind with it
+        stageState[0] = p384 ? (byte) (STAGE_IDENTITY | STAGE_ISSUER_KEY | STAGE_ISSUER_P384)
+                : (byte) (STAGE_IDENTITY | STAGE_ISSUER_KEY);
     }
 
     /** PERSONALIZE part C: verifies the certificate over the staged identity and commits. */
     private void personalizeCertificate(byte[] buffer, short dataLength) {
-        if ((stageState[0] & 0x01) == 0 || (!programBound && (stageState[0] & 0x02) == 0)) {
+        if ((stageState[0] & STAGE_IDENTITY) == 0
+                || (!programBound && (stageState[0] & STAGE_ISSUER_KEY) == 0)) {
             ISOException.throwIt(SW_ERROR_PERSONALIZE_SEQUENCE);
         }
-        if (dataLength < MIN_DER_SIG_LENGTH || dataLength > MAX_SIG_LENGTH) {
+        // The issuer's curve decides the certificate: its size, the version
+        // byte of the message and the hash. A certificate of the other kind
+        // does not verify (0x6677).
+        boolean p384 = programBound ? issuerAlg == ISSUER_ALG_P384
+                : (stageState[0] & STAGE_ISSUER_P384) != 0;
+        short maxCertLength = p384 ? MAX_SIG_LENGTH_384 : MAX_SIG_LENGTH;
+        if (dataLength < MIN_DER_SIG_LENGTH || dataLength > maxCertLength) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
         }
-        if (derSigLength(buffer, ISO7816.OFFSET_CDATA) != dataLength) {
+        if (derSigLength(buffer, ISO7816.OFFSET_CDATA, maxCertLength) != dataLength) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
         // CERT message over the staged identity and the card's OWN public key
-        buildCertMessage(personalizeStage, (short) (UUID_LENGTH + CURRENCY_LENGTH),
+        buildCertMessage(p384 ? CERT_VERSION_P384 : CERT_VERSION,
+                personalizeStage, (short) (UUID_LENGTH + CURRENCY_LENGTH),
                 personalizeStage, ZERO,
                 personalizeStage, UUID_LENGTH,
                 null, ZERO);
-        PublicKey issuer;
-        if (programBound) {
-            issuer = issuerPubKey;
+        boolean certified;
+        if (p384) {
+            if (!programBound) {
+                // Always re-set from the stage (see personalizeIssuerKey)
+                issuerPubKey384.setW(personalizeStage, PERSONALIZE_IDENTITY_LENGTH, P384_PUB_KEY_LENGTH);
+            }
+            certified = verifySig384(scratchpad, ZERO, CERT_MESSAGE_LENGTH,
+                    buffer, ISO7816.OFFSET_CDATA, dataLength, issuerPubKey384);
         } else {
-            // Always re-set from the stage: tempPubKey is shared with VERIFY_TRANSFER_V2
-            tempPubKey.setW(personalizeStage, PERSONALIZE_IDENTITY_LENGTH, PUB_KEY_LENGTH);
-            issuer = tempPubKey;
+            PublicKey issuer;
+            if (programBound) {
+                issuer = issuerPubKey;
+            } else {
+                // Always re-set from the stage: tempPubKey is shared with VERIFY_TRANSFER_V2
+                tempPubKey.setW(personalizeStage, PERSONALIZE_IDENTITY_LENGTH, PUB_KEY_LENGTH);
+                issuer = tempPubKey;
+            }
+            certified = verifySig(scratchpad, ZERO, CERT_MESSAGE_LENGTH,
+                    buffer, ISO7816.OFFSET_CDATA, dataLength, issuer);
         }
-        if (!verifySig(scratchpad, ZERO, CERT_MESSAGE_LENGTH,
-                buffer, ISO7816.OFFSET_CDATA, dataLength, issuer)) {
+        if (!certified) {
             ISOException.throwIt(Constants.SW_ERROR_CARD_DATA_SIGNATURE_INVALID); // 0x6677
         }
 
@@ -1366,6 +1587,13 @@ public class ImpalaApplet extends Applet {
         if (stellarKey != null && stellarKey.isKeyReady()) {
             signStellarBinding();
         }
+        // The same for the P-384 authentication key, under the same rule:
+        // GET_AUTH_KEY reports its two slots only once `personalized` is set,
+        // so they become visible with the identity they were made over or not
+        // at all, and a failure here fails part C.
+        if (authPublicKey != null) {
+            signAuthBinding();
+        }
 
         JCSystem.beginTransaction();
         Util.arrayCopy(personalizeStage, ZERO, accountId, ZERO, UUID_LENGTH);
@@ -1376,10 +1604,17 @@ public class ImpalaApplet extends Applet {
         Util.arrayCopy(personalizeStage, (short) (UUID_LENGTH + CURRENCY_LENGTH + PROGRAM_ID_LENGTH),
                 lastReceiveCounter, ZERO, INT32_LENGTH);
         if (!programBound) {
-            issuerPubKey.setW(personalizeStage, PERSONALIZE_IDENTITY_LENGTH, PUB_KEY_LENGTH);
+            if (p384) {
+                // issuerPubKey384 already holds the staged key the certificate
+                // verified under; this byte is what makes it the trust root.
+                issuerAlg = ISSUER_ALG_P384;
+            } else {
+                issuerPubKey.setW(personalizeStage, PERSONALIZE_IDENTITY_LENGTH, PUB_KEY_LENGTH);
+                issuerAlg = ISSUER_ALG_P256;
+            }
             programBound = true;
         }
-        Util.arrayFillNonAtomic(cardCert, ZERO, MAX_SIG_LENGTH, (byte) 0);
+        Util.arrayFillNonAtomic(cardCert, ZERO, MAX_SIG_LENGTH_384, (byte) 0);
         Util.arrayCopy(buffer, ISO7816.OFFSET_CDATA, cardCert, ZERO, dataLength);
         personalized = true; // LAST write: a tear before this leaves the card unpersonalized
         JCSystem.commitTransaction();
@@ -1391,8 +1626,8 @@ public class ImpalaApplet extends Applet {
     /**
      * TERMINATE (CLA 0x84, INS 0x73, C-DEC required): irreversibly disables the
      * card. The 16-byte payload must equal the card's accountId (binds the
-     * operator to the card in the reader). Both signing keys (P-256 and
-     * Stellar) are cleared so signing is impossible even if a guard were missed;
+     * operator to the card in the reader). Every signing key (P-256, Stellar
+     * and P-384) is cleared so signing is impossible even if a guard were missed;
      * public reads stay available.
      */
     private void processTerminate(byte[] buffer, short dataLength) {
@@ -1412,6 +1647,9 @@ public class ImpalaApplet extends Applet {
         }
         if (stellarKey != null) {
             stellarKey.clearKey();
+        }
+        if (authPrivateKey != null) {
+            authPrivateKey.clearKey();
         }
     }
 
@@ -1484,8 +1722,13 @@ public class ImpalaApplet extends Applet {
      * so a signature under that tag says so (CARD_PIN_PROOF_DOMAIN_PREFIX on
      * the bridge). The two tags differ in their bytes, so neither signature
      * can stand in for the other.</p>
+     *
+     * <p>With {@code p384} (SIGN_AUTH_384) the same message is signed with the
+     * card's P-384 authentication key and SHA-384 instead. The message is
+     * always built here, from a tag, the card's account id and the challenge:
+     * neither key signs a value the host supplies whole.</p>
      */
-    private void signAuth(APDU apdu, byte[] buffer, short dataLength, boolean pinProof) {
+    private void signAuth(APDU apdu, byte[] buffer, short dataLength, boolean pinProof, boolean p384) {
         if (dataLength < MIN_AUTH_CHALLENGE_LENGTH || dataLength > MAX_AUTH_CHALLENGE_LENGTH) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
         }
@@ -1494,8 +1737,14 @@ public class ImpalaApplet extends Applet {
         Util.arrayCopyNonAtomic(accountId, ZERO, scratchpad, AUTH_DOMAIN_TAG_LENGTH, UUID_LENGTH);
         Util.arrayCopyNonAtomic(buffer, ISO7816.OFFSET_CDATA, scratchpad,
                 (short) (AUTH_DOMAIN_TAG_LENGTH + UUID_LENGTH), dataLength);
-        short sigLength = signWithMyKey(scratchpad, ZERO,
-                (short) (AUTH_DOMAIN_TAG_LENGTH + UUID_LENGTH + dataLength));
+        short messageLength = (short) (AUTH_DOMAIN_TAG_LENGTH + UUID_LENGTH + dataLength);
+        if (p384) {
+            // At most 92 message bytes: the signature goes behind them
+            short sigLength = signWithAuthKey(scratchpad, ZERO, messageLength, scratchpad, OFFSET_PROOF_SCRATCH);
+            sendBytes(apdu, scratchpad, OFFSET_PROOF_SCRATCH, sigLength);
+            return;
+        }
+        short sigLength = signWithMyKey(scratchpad, ZERO, messageLength);
         sendBytes(apdu, sigBuffer, ZERO, sigLength);
     }
 
@@ -1577,21 +1826,47 @@ public class ImpalaApplet extends Applet {
      * cannot be registered under another account or card.
      */
     private void signStellarBinding() {
-        buildSkeyHeader(SKEY_PROOF_VERSION);
-        cardECPublicKey.getW(scratchpad, (short) (DOMAIN_TAG_LENGTH + 1 + UUID_LENGTH + UUID_LENGTH));
+        buildKeyMessageHeader(SKEY_DOMAIN_TAG, SKEY_PROOF_VERSION);
+        cardECPublicKey.getW(scratchpad, KEY_MESSAGE_HEADER_LENGTH);
         stellarKey.sign(scratchpad, ZERO, SKEY_PROOF_MESSAGE_LENGTH, scratchpad, OFFSET_PROOF_SCRATCH);
         Util.arrayCopyNonAtomic(scratchpad, OFFSET_PROOF_SCRATCH, stellarProofSig, ZERO, ED25519_SIG_LENGTH);
 
-        buildSkeyHeader(SKEY_BINDING_VERSION);
-        stellarKey.getPublicKey(scratchpad, (short) (DOMAIN_TAG_LENGTH + 1 + UUID_LENGTH + UUID_LENGTH));
+        buildKeyMessageHeader(SKEY_DOMAIN_TAG, SKEY_BINDING_VERSION);
+        stellarKey.getPublicKey(scratchpad, KEY_MESSAGE_HEADER_LENGTH);
         Util.arrayFillNonAtomic(sigBuffer, ZERO, MAX_SIG_LENGTH, (byte) 0);
         signWithMyKey(scratchpad, ZERO, SKEY_BINDING_MESSAGE_LENGTH);
         Util.arrayCopyNonAtomic(sigBuffer, ZERO, stellarBindingSig, ZERO, MAX_SIG_LENGTH);
     }
 
-    /** scratchpad[0..45) := SKEY_DOMAIN_TAG ‖ version ‖ staged accountId ‖ cardId. */
-    private void buildSkeyHeader(byte version) {
-        Util.arrayCopyNonAtomic(SKEY_DOMAIN_TAG, ZERO, scratchpad, ZERO, DOMAIN_TAG_LENGTH);
+    /**
+     * Makes and stores the two cross-signatures of the P-384 authentication
+     * key (docs/pqc-p384.md, section 4.3), over the identity staged by
+     * PERSONALIZE part A and this card's id and keys: authProofSig is the
+     * authentication key's DER signature over AKEY message 0x02 (ECDSA /
+     * SHA-384, zero-padded 104-byte slot) and authBindingSig the P-256 key's
+     * DER signature over AKEY message 0x01 (ECDSA / SHA-256, zero-padded
+     * 72-byte slot). The second is the certified key vouching for the
+     * authentication key; the first is proof of possession, bound to the
+     * account and the card, so the key cannot be registered under another.
+     */
+    private void signAuthBinding() {
+        buildKeyMessageHeader(AKEY_DOMAIN_TAG, AKEY_PROOF_VERSION);
+        cardECPublicKey.getW(scratchpad, KEY_MESSAGE_HEADER_LENGTH);
+        short proofLength = signWithAuthKey(scratchpad, ZERO, AKEY_PROOF_MESSAGE_LENGTH,
+                scratchpad, OFFSET_PROOF_SCRATCH);
+        Util.arrayFillNonAtomic(authProofSig, ZERO, MAX_SIG_LENGTH_384, (byte) 0);
+        Util.arrayCopyNonAtomic(scratchpad, OFFSET_PROOF_SCRATCH, authProofSig, ZERO, proofLength);
+
+        buildKeyMessageHeader(AKEY_DOMAIN_TAG, AKEY_BINDING_VERSION);
+        authPublicKey.getW(scratchpad, KEY_MESSAGE_HEADER_LENGTH);
+        Util.arrayFillNonAtomic(sigBuffer, ZERO, MAX_SIG_LENGTH, (byte) 0);
+        signWithMyKey(scratchpad, ZERO, AKEY_BINDING_MESSAGE_LENGTH);
+        Util.arrayCopyNonAtomic(sigBuffer, ZERO, authBindingSig, ZERO, MAX_SIG_LENGTH);
+    }
+
+    /** scratchpad[0..45) := tag ‖ version ‖ staged accountId ‖ cardId (the SKEY and AKEY messages). */
+    private void buildKeyMessageHeader(byte[] tag, byte version) {
+        Util.arrayCopyNonAtomic(tag, ZERO, scratchpad, ZERO, DOMAIN_TAG_LENGTH);
         scratchpad[DOMAIN_TAG_LENGTH] = version;
         Util.arrayCopyNonAtomic(personalizeStage, ZERO, scratchpad, (short) (DOMAIN_TAG_LENGTH + 1), UUID_LENGTH);
         Util.arrayCopyNonAtomic(cardId, ZERO, scratchpad,
@@ -1601,9 +1876,11 @@ public class ImpalaApplet extends Applet {
     /**
      * Signs an outgoing transfer (SIGN_TRANSFER_V2). The card signs the 89-byte
      * XFER message ("IMPALA-XFER:" ‖ 0x01 ‖ programId ‖ signable) — never the bare
-     * signable — and debits atomically with the idempotency record. The 209-byte
-     * response is sig(72 slot) ‖ pubkey(65) ‖ cardCert(72 slot), assembled into a
-     * zero-filled scratchpad.
+     * signable — and debits atomically with the idempotency record. The
+     * response is sig(72 slot) ‖ pubkey(65) ‖ cardCert slot, assembled into a
+     * zero-filled scratchpad: 209 bytes with the 72-byte certificate slot of a
+     * P-256 issuer, 241 with the 104-byte slot of a P-384 one. The signature is
+     * the P-256 key's under either issuer.
      *
      * Checks, in order: sender is me (0x6231); recipient is not me (0x6232);
      * currency matches unconditionally (0x6229); amount non-zero (0x6239) and
@@ -1673,7 +1950,9 @@ public class ImpalaApplet extends Applet {
      * Verifies and accepts an incoming transfer (VERIFY_TRANSFER_V2) in two phases:
      * <ul>
      *   <li>P1=0x00: stages the 60-byte signable</li>
-     *   <li>P1=0x01: takes the 209-byte tail (sig ‖ pubkey ‖ certificate). Cheap
+     *   <li>P1=0x01: takes the tail (sig ‖ pubkey ‖ certificate) in the size of this
+     *       card's own issuer: 209 bytes under a P-256 issuer, 241 under a P-384
+     *       one (0x6C02 for the other; cards of the two do not transact). Cheap
      *       checks first (lengths, DER headers, identities, currency, amount,
      *       counter rule, overflow-checked credit), then the certificate under
      *       the card's OWN issuer key over the CERT message rebuilt from its own
@@ -1698,7 +1977,8 @@ public class ImpalaApplet extends Applet {
             ISOException.throwIt(ISO7816.SW_INCORRECT_P1P2); // 0x6A86
         }
 
-        if (dataLength != TRANSFER_RESPONSE_LENGTH) {
+        boolean p384 = issuerAlg == ISSUER_ALG_P384;
+        if (dataLength != transferResponseLength()) {
             ISOException.throwIt(SW_ERROR_WRONG_TAIL_LENGTH); // 0x6C02
         }
         if (verifyStage[0] != 1) {
@@ -1707,8 +1987,8 @@ public class ImpalaApplet extends Applet {
         short sigOffset = ISO7816.OFFSET_CDATA;
         short pubOffset = (short) (ISO7816.OFFSET_CDATA + MAX_SIG_LENGTH);
         short certOffset = (short) (pubOffset + PUB_KEY_LENGTH);
-        short sigLength = derSigLength(buffer, sigOffset);
-        short certLength = derSigLength(buffer, certOffset);
+        short sigLength = derSigLength(buffer, sigOffset, MAX_SIG_LENGTH);
+        short certLength = derSigLength(buffer, certOffset, p384 ? MAX_SIG_LENGTH_384 : MAX_SIG_LENGTH);
         if (buffer[pubOffset] != (byte) 0x04) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
@@ -1744,12 +2024,16 @@ public class ImpalaApplet extends Applet {
 
         // Certificate first: the issuer certified THIS key for THIS program, for
         // exactly the signable's sender UUID and currency.
-        buildCertMessage(programId, ZERO,
+        buildCertMessage(p384 ? CERT_VERSION_P384 : CERT_VERSION,
+                programId, ZERO,
                 signableBuffer, TransactionParser.OFFSET_SENDER,
                 signableBuffer, TransactionParser.OFFSET_CURRENCY,
                 buffer, pubOffset);
-        if (!verifySig(scratchpad, ZERO, CERT_MESSAGE_LENGTH,
-                buffer, certOffset, certLength, issuerPubKey)) {
+        if (!(p384
+                ? verifySig384(scratchpad, ZERO, CERT_MESSAGE_LENGTH,
+                        buffer, certOffset, certLength, issuerPubKey384)
+                : verifySig(scratchpad, ZERO, CERT_MESSAGE_LENGTH,
+                        buffer, certOffset, certLength, issuerPubKey))) {
             ISOException.throwIt(SW_ERROR_KEY_VERIFICATION_FAILED); // 0x0022
         }
 
@@ -1818,13 +2102,17 @@ public class ImpalaApplet extends Applet {
     // Message builders / parsers
     // ------------------------------------------------------------------
 
-    /** 0x30 LL ...; returns the total DER length; 0x6A80 unless 8 <= len <= 72 (slot check by the caller). */
-    private short derSigLength(byte[] b, short off) {
+    /**
+     * 0x30 LL ...; returns the total DER length; 0x6A80 unless 8 <= len <= max
+     * (72 for a P-256 signature, 104 for a P-384 one: LL is a single byte in
+     * both). The slot check is the caller's.
+     */
+    private short derSigLength(byte[] b, short off, short max) {
         if (b[off] != (byte) 0x30) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
         short len = (short) ((b[(short) (off + 1)] & 0xFF) + TAG_LENGTH_LENGTH);
-        if (len < MIN_DER_SIG_LENGTH || len > MAX_SIG_LENGTH) {
+        if (len < MIN_DER_SIG_LENGTH || len > max) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
         return len;
@@ -1856,15 +2144,16 @@ public class ImpalaApplet extends Applet {
     }
 
     /**
-     * scratchpad[0..114) := CERT_DOMAIN_TAG ‖ 0x01 ‖ prog ‖ acct ‖ cur ‖ pub65.
+     * scratchpad[0..114) := CERT_DOMAIN_TAG ‖ version ‖ prog ‖ acct ‖ cur ‖ pub65.
+     * The version follows the issuer's curve: 0x01 for P-256, 0x02 for P-384.
      * {@code pub == null} uses the card's OWN public key (PERSONALIZE part C).
      */
-    private void buildCertMessage(byte[] prog, short progOff,
+    private void buildCertMessage(byte version, byte[] prog, short progOff,
             byte[] acct, short acctOff,
             byte[] cur, short curOff,
             byte[] pub, short pubOff) {
         Util.arrayCopyNonAtomic(CERT_DOMAIN_TAG, ZERO, scratchpad, ZERO, DOMAIN_TAG_LENGTH);
-        scratchpad[DOMAIN_TAG_LENGTH] = CERT_VERSION;
+        scratchpad[DOMAIN_TAG_LENGTH] = version;
         Util.arrayCopyNonAtomic(prog, progOff, scratchpad, (short) 13, PROGRAM_ID_LENGTH);
         Util.arrayCopyNonAtomic(acct, acctOff, scratchpad, (short) 29, UUID_LENGTH);
         Util.arrayCopyNonAtomic(cur, curOff, scratchpad, (short) 45, CURRENCY_LENGTH);
@@ -1875,13 +2164,18 @@ public class ImpalaApplet extends Applet {
         }
     }
 
-    /** scratchpad[0..209) := sig72 ‖ pubkey65 ‖ cardCert72, zero-filled first (no stale bytes). */
+    /** The SIGN_TRANSFER_V2 response and VERIFY_TRANSFER_V2 tail of this card: 209 bytes, or 241 under a P-384 issuer. */
+    private short transferResponseLength() {
+        return issuerAlg == ISSUER_ALG_P384 ? TRANSFER_RESPONSE_LENGTH_P384 : TRANSFER_RESPONSE_LENGTH;
+    }
+
+    /** scratchpad[0..209 or 241) := sig72 ‖ pubkey65 ‖ cardCert slot (72 or 104), zero-filled first (no stale bytes). */
     private void buildTransferResponse(byte[] sig72) {
-        Util.arrayFillNonAtomic(scratchpad, ZERO, TRANSFER_RESPONSE_LENGTH, (byte) 0);
+        Util.arrayFillNonAtomic(scratchpad, ZERO, TRANSFER_RESPONSE_LENGTH_P384, (byte) 0);
         Util.arrayCopyNonAtomic(sig72, ZERO, scratchpad, ZERO, MAX_SIG_LENGTH);
         cardECPublicKey.getW(scratchpad, MAX_SIG_LENGTH);
-        Util.arrayCopyNonAtomic(cardCert, ZERO, scratchpad,
-                (short) (MAX_SIG_LENGTH + PUB_KEY_LENGTH), MAX_SIG_LENGTH);
+        Util.arrayCopyNonAtomic(cardCert, ZERO, scratchpad, (short) (MAX_SIG_LENGTH + PUB_KEY_LENGTH),
+                issuerAlg == ISSUER_ALG_P384 ? MAX_SIG_LENGTH_384 : MAX_SIG_LENGTH);
     }
 
     /** GET_PERSONALIZATION flags byte. */
@@ -2083,6 +2377,71 @@ public class ImpalaApplet extends Applet {
         if (!generated) {
             stellarKey = null;
         }
+    }
+
+    /**
+     * Generates the card's P-384 authentication key where the platform has the
+     * curve (docs/pqc-p384.md, section 4.1). Like the other two it is generated
+     * on the card from the platform's own randomness and can be neither loaded
+     * nor read. The new key signs and verifies one fixed message before the
+     * card relies on it; the signature is discarded. A platform that refuses
+     * any step, or whose two directions disagree, leaves the card without an
+     * authentication key (policy bit 0x08 clear, 0x623D): INITIALIZE still
+     * succeeds, and the card signs in with its P-256 key.
+     */
+    private void createAuthKey() {
+        if (ecdsa384 == null) {
+            return;
+        }
+        boolean usable = false;
+        try {
+            authKeyPair.genKeyPair();
+            // The self-test message is the bare tag: 12 bytes, shorter than
+            // every message a verifier accepts, and the signature never leaves
+            // the card.
+            ecdsa384.init(authKeyPair.getPrivate(), Signature.MODE_SIGN);
+            short sigLength = ecdsa384.sign(AKEY_DOMAIN_TAG, ZERO, DOMAIN_TAG_LENGTH, scratchpad, ZERO);
+            ecdsa384.init(authKeyPair.getPublic(), Signature.MODE_VERIFY);
+            usable = ecdsa384.verify(AKEY_DOMAIN_TAG, ZERO, DOMAIN_TAG_LENGTH, scratchpad, ZERO, sigLength);
+        } catch (Exception e) {
+            usable = false;
+        }
+        Util.arrayFillNonAtomic(scratchpad, ZERO, MAX_SIG_LENGTH_384, (byte) 0);
+        if (usable) {
+            authPrivateKey = (ECPrivateKey) authKeyPair.getPrivate();
+            authPublicKey = (ECPublicKey) authKeyPair.getPublic();
+            return;
+        }
+        // A key the card will never use is not kept.
+        try {
+            authKeyPair.getPrivate().clearKey();
+        } catch (Exception e) {
+            // nothing to clear, or the platform refuses: the key stays unreachable either way
+        }
+    }
+
+    /**
+     * Signs data with the card's P-384 authentication key (ECDSA-SHA384) and
+     * returns the signature length (at most 104). Callers build the message
+     * themselves: SIGN_AUTH_384 and the AKEY proof are the only two.
+     */
+    private short signWithAuthKey(byte[] buffer, short offset, short length, byte[] sig, short sigOffset) {
+        if (authPrivateKey == null || !authPrivateKey.isInitialized()) {
+            ISOException.throwIt(SW_ERROR_AUTH_KEY_MISSING);
+        }
+        try {
+            ecdsa384.init(authPrivateKey, Signature.MODE_SIGN);
+        } catch (Exception e) {
+            ISOException.throwIt(SW_ERROR_INIT_SIGNER);
+        }
+        return ecdsa384.sign(buffer, offset, length, sig, sigOffset);
+    }
+
+    /** Verifies an ECDSA-SHA384 signature against the given P-384 public key (a certificate of a P-384 issuer). */
+    private boolean verifySig384(byte[] inBuff, short inOffset, short inLength,
+            byte[] sig, short sigOffset, short sigLength, PublicKey pubKey) {
+        ecdsa384.init(pubKey, Signature.MODE_VERIFY);
+        return ecdsa384.verify(inBuff, inOffset, inLength, sig, sigOffset, sigLength);
     }
 
     /** Signs data with the card's EC private key (ECDSA-SHA256). Returns signature length. */

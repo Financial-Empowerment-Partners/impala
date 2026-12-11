@@ -14,11 +14,13 @@ and redemption (lane C2: `/offline/*`, `/admin/offline/*`) are **not built**;
 
 ## What the issuer key is
 
-One P-256 key per deployment. It signs:
+One key per deployment, on P-256 (the default) or P-384. It signs:
 
 - **card certificates** — ECDSA over the 114-byte CERT message
-  `"IMPALA-CERT:" ‖ 0x01 ‖ programId ‖ accountId ‖ currency ‖ cardPubKey`
-  (`impala-card/docs/transfer-protocol.md` §2). A card refuses to finish
+  `"IMPALA-CERT:" ‖ version ‖ programId ‖ accountId ‖ currency ‖ cardPubKey`
+  (`impala-card/docs/transfer-protocol.md` §2): version `0x01` and SHA-256
+  under a P-256 key, version `0x02` and SHA-384 under a P-384 key
+  ([`../pqc-p384.md`](../pqc-p384.md) §5). A card refuses to finish
   personalization (and so refuses `SIGN_AUTH`, i.e. card login) until it holds
   a certificate that verifies under its issuer key;
 - (lane C2) every credit the bridge sends to a card.
@@ -35,6 +37,24 @@ The first generation also mints the **program identity**, which never changes:
 |---|---|
 | `program_id_hex` (16 random bytes) | PERSONALIZE part A on every card; inside every CERT/XFER message |
 | `redemption_uuid` | the recipient a card names when it signs a redemption (lane C2) |
+
+### Choosing the curve
+
+`POST /admin/card-issuer/generate` takes `alg`: `p256` (the default) or
+`p384` (`impalactl card issuer generate --alg p384`). The list, the public
+`GET /card-issuer` and the certify response all say which one a key is.
+
+- A **P-384 issuer certifies only applet 0.5 cards** on hardware with P-384.
+  An older applet, and a 0.5 card on a platform without the primitives
+  (`0x623D`), refuse its 97-byte key at personalization. Generate a P-384 key
+  only for a program whose cards are all 0.5.
+- Moving an existing program from P-256 to P-384 is an ordinary **rotation**:
+  the same confirmation, and like every rotation the program key must be
+  re-installed on cards and the cards re-certified. Cards of the two keys do
+  not accept each other's transfers (as cards of any two issuer keys never
+  did).
+- P-384 raises the classical security margin of the certificate chain. It is
+  not post-quantum; see `pqc-p384.md` §8.
 
 ## Prerequisites
 

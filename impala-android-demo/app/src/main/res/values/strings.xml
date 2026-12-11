@@ -116,6 +116,7 @@
     <string name="nfc_not_available">NFC is not available on this device</string>
     <string name="nfc_disabled">Please enable NFC in device settings</string>
     <string name="card_registered">Card registered successfully</string>
+    <string name="card_registered_auth_key_pending">Card registered. Its P-384 sign-in key was not registered (%1$s): the card signs in with its P-256 key until it is, and the app tries again at the next card sign-in.</string>
     <string name="card_registration_failed">Card registration failed</string>
     <string name="card_refused_wrong_version">This card runs applet %1$s; registration needs 0.2 or newer.</string>
     <string name="card_refused_not_personalized">This card has not been issued yet.</string>

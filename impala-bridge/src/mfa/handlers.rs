@@ -20,18 +20,19 @@ use totp_rs::{Algorithm, Secret, TOTP};
 use uuid::Uuid;
 
 use crate::auth::{AdminUser, AuthContext, AuthSource, Privileged, ReadAccounts};
+use crate::cardkey::CardSigningKey;
 use crate::client_source::ClientSource;
 use crate::constants::{
     AMR_CARD, AMR_CARD_PIN, AMR_MFA, AMR_TOTP, DEVICE_KEY_PURPOSE_ENROLL,
-    DEVICE_KEY_PURPOSE_STEP_UP, DEVICE_SIGNATURE_MAX_BYTES, DEVICE_USER_VERIFICATION_BIOMETRIC,
-    DEVICE_USER_VERIFICATION_NONE, MFA_CHALLENGE_BYTES, MFA_CHALLENGE_MAX_OUTSTANDING,
-    MFA_CHALLENGE_TTL_SECS, MFA_CODE_REPLAY_WINDOW_SECS, MFA_REAUTH_MAX_AGE_SECS, MFA_STEP_UP_CARD,
-    MFA_STEP_UP_DEVICE, MFA_STEP_UP_TOTP, PREAUTH_SOURCE_MAX_REQUESTS, PREAUTH_SOURCE_WINDOW_SECS,
+    DEVICE_KEY_PURPOSE_STEP_UP, DEVICE_USER_VERIFICATION_BIOMETRIC, DEVICE_USER_VERIFICATION_NONE,
+    MFA_CHALLENGE_BYTES, MFA_CHALLENGE_MAX_OUTSTANDING, MFA_CHALLENGE_TTL_SECS,
+    MFA_CODE_REPLAY_WINDOW_SECS, MFA_REAUTH_MAX_AGE_SECS, MFA_STEP_UP_CARD, MFA_STEP_UP_DEVICE,
+    MFA_STEP_UP_TOTP, PREAUTH_SOURCE_MAX_REQUESTS, PREAUTH_SOURCE_WINDOW_SECS,
     RATE_LIMIT_MAX_REQUESTS, RATE_LIMIT_WINDOW_SECS, REFRESH_TOKEN_TTL_SECS,
 };
 use crate::error::AppError;
 use crate::handlers::card_auth::{
-    decode_challenge_entry, encode_challenge_entry, live_challenges, verify_card_signature,
+    decode_challenge_entry, encode_challenge_entry, live_challenges, verify_card_signature_with,
 };
 use crate::jwt::{JwtKeys, SessionAssurance};
 use crate::mfa::{
@@ -39,6 +40,7 @@ use crate::mfa::{
     MfaConfig,
 };
 use crate::models::TokenResponse;
+use crate::sigsuite::Suite;
 
 fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -51,11 +53,7 @@ fn forbidden(code: &'static str, msg: &'static str) -> AppError {
 /// Decode a hex DER signature argument, bounding its size (a bad encoding is a
 /// generic 401 — a presented factor is never silently dropped).
 fn decode_sig(hex_str: &str) -> Result<Vec<u8>, AppError> {
-    let bytes = hex::decode(hex_str).map_err(|_| AppError::Unauthorized)?;
-    if bytes.is_empty() || bytes.len() > DEVICE_SIGNATURE_MAX_BYTES {
-        return Err(AppError::Unauthorized);
-    }
-    Ok(bytes)
+    crate::mfa::decode_signature(hex_str)
 }
 
 // ── GET /mfa/status ────────────────────────────────────────────────────────
@@ -168,8 +166,14 @@ pub struct StepUpRequest {
     pub card_id: Option<String>, // card
     #[serde(default)]
     pub signature: Option<String>, // card
+    /// card: the same challenge signed by the P-384 authentication key
+    /// (`docs/pqc-p384.md` §4.4)
+    #[serde(default)]
+    pub signature_p384: Option<String>,
     #[serde(default)]
     pub pin_proof: Option<String>, // card
+    #[serde(default)]
+    pub pin_proof_p384: Option<String>, // card
     #[serde(default)]
     pub key_id: Option<String>, // device
     #[serde(default)]
@@ -280,6 +284,10 @@ pub async fn mfa_step_up(
     reissue(&redis_pool, &jwt_keys, &context, &role, &assurance).await
 }
 
+/// The caller's own active card's keys: two binds.
+pub(crate) const STEP_UP_CARD_LOOKUP_SQL: &str = "SELECT ec_pubkey, auth_pubkey::TEXT FROM card \
+     WHERE card_id = $1 AND account_id = $2 AND is_delete = FALSE";
+
 /// Verify a card step-up: the caller's own card signed the challenge
 /// (`SIGN_AUTH` → `sc`), optionally with a PIN proof (`pin`).
 async fn step_up_card(
@@ -292,33 +300,44 @@ async fn step_up_card(
 ) -> Result<(), AppError> {
     let card_id = payload.card_id.as_deref().ok_or(AppError::Unauthorized)?;
     crate::validate::validate_card_id(card_id)?;
-    let sig = decode_sig(payload.signature.as_deref().unwrap_or(""))?;
     let account_uuid = Uuid::parse_str(account_id).map_err(|_| AppError::Unauthorized)?;
 
-    let row = sqlx::query_as::<_, (String,)>(
-        "SELECT ec_pubkey FROM card WHERE card_id = $1 AND account_id = $2 AND is_delete = FALSE",
-    )
-    .bind(card_id)
-    .bind(account_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        warn!("mfa: step-up card lookup error: {e}");
-        AppError::InternalError("Database error".to_string())
-    })?;
-    let Some((ec_pubkey_hex,)) = row else {
+    let row = sqlx::query_as::<_, (String, Option<String>)>(STEP_UP_CARD_LOOKUP_SQL)
+        .bind(card_id)
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| {
+            warn!("mfa: step-up card lookup error: {e}");
+            AppError::InternalError("Database error".to_string())
+        })?;
+    let Some((ec_pubkey_hex, auth_pubkey_hex)) = row else {
         return Err(AppError::Unauthorized);
     };
-    let ec_pubkey = hex::decode(ec_pubkey_hex.trim()).map_err(|_| AppError::Unauthorized)?;
+    // The same key choice as a sign-in: a card with a P-384 authentication
+    // key steps up with it and nothing else.
+    let card_key = CardSigningKey::from_row(&ec_pubkey_hex, auth_pubkey_hex.as_deref())
+        .ok_or(AppError::Unauthorized)?;
 
-    if !verify_card_signature(&ec_pubkey, &account_uuid, challenge, &sig) {
+    // Both signatures may ride the request; the row says which one counts.
+    let sig_hex = card_key
+        .presented(
+            payload.signature.as_deref(),
+            payload.signature_p384.as_deref(),
+        )?
+        .ok_or(AppError::Unauthorized)?;
+    let sig = decode_sig(sig_hex)?;
+    if !verify_card_signature_with(&card_key, &account_uuid, challenge, &sig) {
         return Err(AppError::Unauthorized);
     }
     methods.push(AMR_CARD.to_string());
 
-    if let Some(proof_hex) = payload.pin_proof.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(proof_hex) = card_key.presented(
+        payload.pin_proof.as_deref(),
+        payload.pin_proof_p384.as_deref(),
+    )? {
         let der = decode_sig(proof_hex)?;
-        if !verify_pin_proof(&ec_pubkey, &account_uuid, challenge, &der) {
+        if !verify_pin_proof(&card_key, &account_uuid, challenge, &der) {
             return Err(AppError::Unauthorized);
         }
         if cfg.card_pin_trust_certified && !crate::mfa::card_pin_trusted(pool, card_id).await? {
@@ -467,6 +486,9 @@ async fn reissue(
 #[derive(Serialize, sqlx::FromRow)]
 pub struct DeviceKeyView {
     pub key_id: Uuid,
+    /// The key's signature suite (`sigsuite` name: `p256`, `p384`,
+    /// `p384-mldsa65`, …). Appended in 042.
+    pub alg: String,
     pub label: Option<String>,
     pub platform: Option<String>,
     pub user_verification: String,
@@ -477,7 +499,7 @@ pub struct DeviceKeyView {
 
 /// The column list every device-key read projects (the epoch cast keeps the
 /// timestamp a plain integer on the wire).
-const DEVICE_KEY_COLUMNS: &str = "key_id, label, platform, user_verification, \
+const DEVICE_KEY_COLUMNS: &str = "key_id, alg, label, platform, user_verification, \
      EXTRACT(EPOCH FROM created_at)::BIGINT AS created_at_unix";
 
 /// `GET /mfa/device-keys` — the caller's active device keys (public data).
@@ -505,9 +527,54 @@ fn device_keys_query() -> String {
     )
 }
 
+/// Six columns, six binds: account, key, suite, label, platform, declaration.
+/// Pinned with its bind sites by `device_key_insert_binds_pinned`.
+pub(crate) const DEVICE_KEY_INSERT_SQL: &str = "INSERT INTO mfa_device_key \
+     (account_id, public_key_hex, alg, label, platform, user_verification) \
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING key_id";
+
+/// The suite a new key asks for, if this bridge enrolls it. An absent `alg`
+/// is `p256` (every client before 042); an unknown one is a 400, and one the
+/// operator does not enroll is refused by name so a client can pick another.
+fn enroll_suite(cfg: &MfaConfig, alg: Option<&str>) -> Result<Suite, AppError> {
+    let name = alg.unwrap_or(Suite::P256.name());
+    let suite = Suite::from_name(name).ok_or_else(|| {
+        AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "device_key_alg_unknown",
+            "alg is not a signature suite this bridge knows",
+        )
+    })?;
+    if !cfg.device_enroll_algs.contains(&suite) {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "device_key_alg_not_allowed",
+            "This bridge does not enroll device keys of that signature suite",
+        ));
+    }
+    Ok(suite)
+}
+
+fn bad_device_public_key(suite: Suite) -> AppError {
+    AppError::BadRequest(format!(
+        "public_key must be {} hex characters for a {} key: an uncompressed point{}",
+        suite.public_key_len() * 2,
+        suite.name(),
+        if suite.is_post_quantum() {
+            " followed by the raw ML-DSA public key"
+        } else {
+            ""
+        }
+    ))
+}
+
 #[derive(Deserialize)]
 pub struct EnrollDeviceKeyRequest {
     pub public_key: String,
+    /// The key's signature suite. Absent = `p256`, what every client before
+    /// 042 enrolls.
+    #[serde(default)]
+    pub alg: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -545,12 +612,16 @@ pub async fn enroll_device_key(
     )
     .await?;
 
-    let pubkey = hex::decode(payload.public_key.trim())
+    let suite = enroll_suite(&mfa_cfg, payload.alg.as_deref())?;
+    // The stored hex is the uniqueness key: one canonical spelling.
+    let public_key_hex = payload.public_key.trim().to_ascii_lowercase();
+    if public_key_hex.len() != suite.public_key_len() * 2 {
+        return Err(bad_device_public_key(suite));
+    }
+    let pubkey = hex::decode(&public_key_hex)
         .map_err(|_| AppError::BadRequest("public_key must be hex".to_string()))?;
-    if pubkey.len() != 65 || pubkey[0] != 0x04 {
-        return Err(AppError::BadRequest(
-            "public_key must be a 65-byte uncompressed P-256 point".to_string(),
-        ));
+    if !suite.public_key_is_well_formed(&pubkey) {
+        return Err(bad_device_public_key(suite));
     }
     let uv = match payload.user_verification.as_deref() {
         None | Some(DEVICE_USER_VERIFICATION_NONE) => DEVICE_USER_VERIFICATION_NONE,
@@ -566,6 +637,7 @@ pub async fn enroll_device_key(
     let challenge = take_challenge(&redis_pool, &context.account_id, &payload.challenge).await?;
     let sig = decode_sig(&payload.signature)?;
     if !crate::mfa::verify_device_assertion(
+        suite,
         &pubkey,
         DEVICE_KEY_PURPOSE_ENROLL,
         &context.account_id,
@@ -580,30 +652,28 @@ pub async fn enroll_device_key(
         warn!("mfa: enroll begin tx error: {e}");
         AppError::InternalError("Database error".to_string())
     })?;
-    let key_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO mfa_device_key (account_id, public_key_hex, label, platform, user_verification) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING key_id",
-    )
-    .bind(&context.account_id)
-    .bind(payload.public_key.trim())
-    .bind(payload.label.as_deref())
-    .bind(payload.platform.as_deref())
-    .bind(uv)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if let sqlx::Error::Database(db) = &e {
-            if db.code().as_deref() == Some("23505") {
-                return AppError::coded(
-                    StatusCode::CONFLICT,
-                    "device_key_in_use",
-                    "This device key is already registered",
-                );
+    let key_id: Uuid = sqlx::query_scalar(DEVICE_KEY_INSERT_SQL)
+        .bind(&context.account_id)
+        .bind(&public_key_hex)
+        .bind(suite.name())
+        .bind(payload.label.as_deref())
+        .bind(payload.platform.as_deref())
+        .bind(uv)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(db) = &e {
+                if db.code().as_deref() == Some("23505") {
+                    return AppError::coded(
+                        StatusCode::CONFLICT,
+                        "device_key_in_use",
+                        "This device key is already registered",
+                    );
+                }
             }
-        }
-        warn!("mfa: enroll insert error: {e}");
-        AppError::InternalError("Database error".to_string())
-    })?;
+            warn!("mfa: enroll insert error: {e}");
+            AppError::InternalError("Database error".to_string())
+        })?;
     crate::events::emit_event(
         &mut tx,
         &crate::events::AccountEvent::MfaDeviceKeyRegistered {
@@ -880,4 +950,88 @@ pub async fn admin_delete_device_key(
     Path((account_id, key_id)): Path<(String, Uuid)>,
 ) -> Result<Json<Value>, AppError> {
     revoke_device_key(&pool, &account_id, key_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const HANDLER_SRC: &str = include_str!("handlers.rs");
+
+    fn cfg(enroll: Vec<Suite>) -> MfaConfig {
+        MfaConfig {
+            required_roles: HashSet::new(),
+            max_age_secs: crate::constants::MFA_MAX_AGE_SECS_DEFAULT,
+            card_pin_trust_certified: true,
+            device_biometric_claimed: false,
+            device_enroll_algs: enroll,
+            device_accept_algs: crate::sigsuite::ALL_SUITES.to_vec(),
+        }
+    }
+
+    /// Widening this INSERT is the bug the compiler cannot see: the column
+    /// list, the placeholders and the bind sites move together.
+    #[test]
+    fn device_key_insert_binds_pinned() {
+        assert_eq!(
+            DEVICE_KEY_INSERT_SQL,
+            "INSERT INTO mfa_device_key \
+             (account_id, public_key_hex, alg, label, platform, user_verification) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING key_id"
+        );
+        let start = HANDLER_SRC
+            .find("sqlx::query_scalar(DEVICE_KEY_INSERT_SQL)")
+            .unwrap();
+        let end = start + HANDLER_SRC[start..].find(".fetch_one(").unwrap();
+        let binds: Vec<&str> = HANDLER_SRC[start..end]
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(".bind("))
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                ".bind(&context.account_id)",
+                ".bind(&public_key_hex)",
+                ".bind(suite.name())",
+                ".bind(payload.label.as_deref())",
+                ".bind(payload.platform.as_deref())",
+                ".bind(uv)",
+            ]
+        );
+        // Every read projects the suite, once.
+        assert!(DEVICE_KEY_COLUMNS.starts_with("key_id, alg, label,"));
+    }
+
+    #[test]
+    fn enrollment_suite_defaults_to_p256_and_follows_the_policy() {
+        let all = cfg(crate::sigsuite::ALL_SUITES.to_vec());
+        assert_eq!(enroll_suite(&all, None).unwrap(), Suite::P256);
+        assert_eq!(enroll_suite(&all, Some("p384")).unwrap(), Suite::P384);
+        assert_eq!(enroll_suite(&all, Some("p384-mldsa65")).unwrap().id(), 0x65);
+        assert!(enroll_suite(&all, Some("P384")).is_err());
+        assert!(enroll_suite(&all, Some("")).is_err());
+        assert!(enroll_suite(&all, Some("ed25519")).is_err());
+
+        // A post-quantum-only bridge refuses the legacy default too: an old
+        // client cannot enroll a p256 key by leaving the field out.
+        let pq_only = cfg(vec![Suite::P384MlDsa(crate::sigsuite::MlDsa::L65)]);
+        assert!(enroll_suite(&pq_only, None).is_err());
+        assert!(enroll_suite(&pq_only, Some("p384")).is_err());
+        assert!(enroll_suite(&pq_only, Some("p384-mldsa65")).is_ok());
+    }
+
+    #[test]
+    fn enroll_request_alg_is_optional() {
+        let old: EnrollDeviceKeyRequest =
+            serde_json::from_str(r#"{"public_key":"04","challenge":"00","signature":"30"}"#)
+                .unwrap();
+        assert!(old.alg.is_none());
+        let new: EnrollDeviceKeyRequest = serde_json::from_str(
+            r#"{"public_key":"04","alg":"p384-mldsa65","challenge":"00","signature":"30"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.alg.as_deref(), Some("p384-mldsa65"));
+    }
 }

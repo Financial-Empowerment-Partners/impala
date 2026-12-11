@@ -7,7 +7,9 @@ import com.impala.sdk.models.TransferProtocol
 /**
  * The bridge redemption tuple (`POST /offline/redemptions`): the 60-byte
  * signable plus the card's DER signature over the 89-byte XFER message, its
- * public key and its issuer certificate, all lowercase hex.
+ * public key and its issuer certificate, all lowercase hex. The signature is
+ * P-256 (8..72 bytes); the certificate is the issuer's, 8..72 bytes from a
+ * P-256 issuer and up to 104 from a P-384 one (`docs/pqc-p384.md` §5.2).
  */
 data class RedemptionTuple(
     val signableHex: String,
@@ -18,7 +20,8 @@ data class RedemptionTuple(
     init {
         require(signableHex.length == 120) { "signable must be 60 bytes" }
         require(cardPubkeyHex.length == 130) { "card pubkey must be 65 bytes" }
-        require(signatureDerHex.length in 16..144 && cardCertHex.length in 16..144) { "DER fields must be 8..72 bytes" }
+        require(signatureDerHex.length in 16..144) { "the signature must be 8..72 bytes of DER" }
+        require(cardCertHex.length in 16..208) { "the certificate must be 8..104 bytes of DER" }
     }
 
     val signable: Signable get() = Signable.decode(Hex.decode(signableHex, 60))

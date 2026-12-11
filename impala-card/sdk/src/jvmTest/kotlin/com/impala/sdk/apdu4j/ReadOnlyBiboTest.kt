@@ -68,9 +68,19 @@ class ReadOnlyBiboTest {
 
     @Test
     fun `SIGN_AUTH over a read-only jcardsim session is CardFlowException ReadOnlyRefused SIGN_AUTH`() {
+        // On a card without P-384 and on one with a P-384 authentication key: the first
+        // signing command of a sign-in is SIGN_AUTH on both, and it is what the guard refuses.
+        signInIsRefused(com.impala.jcardsim.jc31.CardPlatform.JC305_NO_P384, both = false)
+        signInIsRefused(com.impala.jcardsim.jc31.CardPlatform.JC305, both = false)
+        signInIsRefused(com.impala.jcardsim.jc31.CardPlatform.JC305, both = true)
+    }
+
+    private fun signInIsRefused(platform: com.impala.jcardsim.jc31.CardPlatform, both: Boolean) {
+        val command = "SIGN_AUTH"
+        val keyless = platform == com.impala.jcardsim.jc31.CardPlatform.JC305_NO_P384
         val u = UUID.randomUUID()
         val account = ByteBuffer.allocate(16).putLong(u.mostSignificantBits).putLong(u.leastSignificantBits).array()
-        val card = personalizedCard(TestIssuer(), account)
+        val card = personalizedCard(TestIssuer(), account, platform = platform)
         val seen = mutableListOf<ApduExchange>()
         val sdk = ImpalaSDK(TracingBibo(ReadOnlyBibo(card.bibo), { seen += it }), null)
 
@@ -78,16 +88,21 @@ class ReadOnlyBiboTest {
         val identity = CardIdentity.read(sdk)
         assertTrue(identity.isPersonalized)
         var signs = 0
-        card.bibo.debugTrace = { c, _ -> if ((c[1].toInt() and 0xFF) == 0x25) signs++ }
+        card.bibo.debugTrace = { c, _ -> if ((c[1].toInt() and 0xFF) == 0x25 || (c[1].toInt() and 0xFF) == 0x3D) signs++ }
 
         // ...the signing oracle does not.
-        val e = assertFailsWith<CardFlowException> { CardAuthFlow.sign(sdk, "ab".repeat(32)) }
+        val e = assertFailsWith<CardFlowException> {
+            if (both) CardAuthFlow.signBoth(sdk, "ab".repeat(32)) else CardAuthFlow.sign(sdk, "ab".repeat(32))
+        }
         val refused = assertIs<CardError.ReadOnlyRefused>(e.error)
-        assertEquals("SIGN_AUTH", refused.command)
+        assertEquals(command, refused.command)
         assertEquals("card_error_read_only_refused", refused.userMessageKey)
         assertEquals(0, signs)
         assertEquals(ApduExchange.Outcome.REFUSED, seen.last().outcome)
-        assertEquals("SIGN_AUTH", seen.last().insName)
-        assertTrue(seen.dropLast(1).all { it.outcome == ApduExchange.Outcome.OK })
+        assertEquals(command, seen.last().insName)
+        // Every read before it was answered: 9000, or, on the card without P-384, GET_AUTH_KEY's
+        // documented 623D (the identity read asks an applet 0.5 card for its authentication key).
+        assertTrue(seen.dropLast(1).all { it.outcome == ApduExchange.Outcome.OK || ApduNames.isExpectedStatus(it.cla, it.ins, it.sw) })
+        assertEquals(if (keyless) 1 else 0, seen.count { it.outcome == ApduExchange.Outcome.CARD_ERROR })
     }
 }

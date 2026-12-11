@@ -95,6 +95,14 @@ data class CardChallengeResponse(
  * over the pinned card-auth message `"IMPALA-AUTH:" || accountId (16B) ||
  * challenge`. The applet adds the domain prefix and account ID itself — only
  * the raw challenge bytes are sent to the card.
+ *
+ * A card with a P-384 authentication key (applet 0.5) signs the same
+ * challenge with that key too, and both go in one request: the P-256 values
+ * in the fields they always had ([signature], [pin_proof]) and the P-384
+ * values beside them ([signature_p384], [pin_proof_p384]). The bridge decides
+ * from its own card row which one counts (docs/pqc-p384.md §4.4). Gson omits
+ * nulls, so the request of a card without the key is byte for byte what it
+ * was before these fields existed.
  */
 data class CardAuthRequest(
     val card_id: String,
@@ -103,6 +111,10 @@ data class CardAuthRequest(
     val pin_proof: String? = null,
     val device_key_id: String? = null,
     val device_signature: String? = null,
+    /** The challenge signed by the card's P-384 authentication key (`SIGN_AUTH_384`), hex DER. */
+    val signature_p384: String? = null,
+    /** The PIN proof under the same key (`SIGN_AUTH_384` P1=0x01), hex DER. */
+    val pin_proof_p384: String? = null,
 )
 
 /** Response from `GET /auth/okta/config`. Contains Okta client configuration. */

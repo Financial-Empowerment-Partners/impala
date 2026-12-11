@@ -1,0 +1,39 @@
+[package]
+name = "soroban-impala-pq-verifier"
+version = "0.1.0"
+edition = "2021"
+# Matches the repository LICENSE-2.0.txt (checked by cargo-deny).
+license = "Apache-2.0"
+publish = false
+# soroban-sdk 30 requires 1.91; the WASM target is wasm32v1-none (the SDK's
+# build.rs rejects wasm32-unknown-unknown on rustc 1.82+).
+rust-version = "1.91"
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+# 30.x is the first SDK with the CAP-0087 ML-DSA host functions (Protocol 30).
+# Independent of ../integration-test, which stays on its own pin.
+soroban-sdk = { version = "30.0.0" }
+
+[dev-dependencies]
+soroban-sdk = { version = "30.0.0", features = ["testutils"] }
+# Test signer only. The same crate (and, through Cargo.lock, the same version)
+# soroban-env-host 30 verifies with, so it adds nothing to the audited tree.
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+debug = 0
+opt-level = "z"
+overflow-checks = true
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[profile.release-with-logs]
+inherits = "release"
+debug-assertions = true

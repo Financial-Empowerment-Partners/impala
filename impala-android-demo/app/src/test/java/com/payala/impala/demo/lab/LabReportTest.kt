@@ -165,6 +165,60 @@ class LabReportTest {
     }
 
     @Test
+    fun `a P-384 issuer key has a fingerprint too, and the Device tab shows the key's curve`() {
+        val sim = SimCard(issuer = com.impala.simulator.TestIssuer.p384())
+        val inspection = sim.inspect()
+        assertEquals(194, sim.issuerPubHex.length)
+        val fp = LabReport.issuerKeyFingerprint(sim.issuerPubHex)
+        assertEquals(inspection.issuerKeyFingerprint, fp)
+        assertTrue(fp!!, Regex("""^([0-9a-f]{2}:){9}[0-9a-f]{2}$""").matches(fp))
+        assertEquals(fp, LabReport.issuerKeyFingerprint("  " + sim.issuerPubHex.uppercase() + " "))
+        assertEquals("p384", LabReport.issuerKeyAlg(sim.issuerPubHex))
+        assertEquals("p256", LabReport.issuerKeyAlg(SimCard().issuerPubHex))
+        // neither length, not hex, not an uncompressed point: no fingerprint, no curve
+        for (bad in listOf(sim.issuerPubHex.dropLast(2), sim.issuerPubHex + "00", "zz".repeat(97), "02" + "ab".repeat(96), "04" + "ab".repeat(80))) {
+            assertEquals(bad.length.toString(), null, LabReport.issuerKeyFingerprint(bad))
+            assertEquals(null, LabReport.issuerKeyAlg(bad))
+        }
+
+        fun rows(issuerJson: String): Map<String, LabRow.Item> {
+            val probe = com.payala.impala.demo.ui.lab.BridgeProbe("https://bridge.example.test", "testnet", CannedBridge.healthy(issuerJson = issuerJson).client).tryRun()!!
+            return LabReport.device(res, BuildInfo.rows(ctx, com.payala.impala.demo.ui.lab.ReaderState.NFC_ENABLED), probe, null, null)
+                .filterIsInstance<LabRow.Item>().associateBy { it.label }
+        }
+        val curve = ctx.getString(R.string.lab_row_bridge_issuer_alg)
+        val p384 = rows("""{"configured":true,"version":2,"alg":"p384","public_key_hex":"${sim.issuerPubHex}","fingerprint":"6696efc3d3b026c6f1c9","redemption_uuid":"40000000-0000-4000-8000-000000000009","program_id_hex":"${sim.programIdHex}"}""")
+        assertEquals(fp, p384.getValue(ctx.getString(R.string.lab_row_bridge_issuer_fp)).value)
+        assertEquals(ctx.getString(R.string.lab_issuer_alg_p384), p384.getValue(curve).value)
+        // a bridge that sends no `alg` (older than P-384 issuers): the curve is told from its 130-hex key
+        val old = rows(CannedBridge.issuer(SimCard().issuerPubHex, "a0".repeat(16)))
+        assertEquals(ctx.getString(R.string.lab_issuer_alg_p256), old.getValue(curve).value)
+    }
+
+    @Test
+    fun `the card screen and the export show the issuer's curve and the authentication key by fingerprint only`() {
+        val sim = SimCard(issuer = com.impala.simulator.TestIssuer.p384())
+        val inspection = sim.inspect()
+        val rows = LabReport.screen(res, inspection, reveal = false).filterIsInstance<LabRow.Item>().associateBy { it.label }
+        assertEquals(ctx.getString(R.string.lab_issuer_alg_p384), rows.getValue(ctx.getString(R.string.lab_row_issuer_alg)).value)
+        assertEquals(inspection.authKeyFingerprint, rows.getValue(ctx.getString(R.string.lab_row_auth_key)).value)
+        val headers = LabReport.screen(res, inspection, reveal = false).filterIsInstance<LabRow.Header>().map { it.title }
+        assertTrue(ctx.getString(R.string.lab_group_auth_key) in headers)
+
+        val text = export(inspection)
+        assertTrue(text, text.contains("issuer key fingerprint: ${inspection.issuerKeyFingerprint}  curve: p384"))
+        assertTrue(text.contains("auth key (P-384) fingerprint: ${inspection.authKeyFingerprint}  binding: true  proof: true"))
+        assertFalse("the 194-hex issuer key leaked", text.contains(sim.issuerPubHex, ignoreCase = true))
+        val authPub = com.impala.sdk.flows.Hex.encode(sim.card.sdk.getAuthKey()!!.publicKey)
+        assertFalse("the authentication key leaked", text.contains(authPub, ignoreCase = true))
+
+        // a card without the key has no such group
+        val plain = SimCard(platform = com.impala.jcardsim.jc31.CardPlatform.JC305_NO_P384).inspect()
+        assertFalse(ctx.getString(R.string.lab_group_auth_key) in LabReport.screen(res, plain, reveal = false).filterIsInstance<LabRow.Header>().map { it.title })
+        assertTrue(export(plain).contains("auth key (P-384) fingerprint: none  binding: n/a  proof: n/a"))
+    }
+
+    @Test
     fun `the Device tab names the Stellar network once`() {
         val network = ctx.getString(R.string.lab_row_bridge_network)
         assertEquals(network, ctx.getString(R.string.lab_build_network))

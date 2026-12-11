@@ -5,8 +5,9 @@ package com.impala.applet;
  * Constants shared across the applet: APDU instruction codes, PIN type identifiers,
  * data size definitions, and status word error codes.
  *
- * This is the number registry for the card protocol (applet 0.4: transfer
- * protocol v1, the Stellar key and cardholder verification for sign-in). Every INS / SW / length here is mirrored byte-for-byte in the
+ * This is the number registry for the card protocol (applet 0.5: transfer
+ * protocol v1, the Stellar key, cardholder verification for sign-in and the
+ * P-384 authentication key and issuer). Every INS / SW / length here is mirrored byte-for-byte in the
  * SDK's Constants.kt and documented in docs/apdu.md; ApduDocDriftTest pins the
  * three together.
  */
@@ -45,7 +46,7 @@ public class Constants {
     // (historically documented as Set/Get Ext Pubkey; never dispatched).
     public static final byte INS_SIGN_TRANSFER_V2 = (byte) 0x30;     // CLA 0x00 only (209-byte response)
     public static final byte INS_VERIFY_TRANSFER_V2 = (byte) 0x31;   // CLA 0x00 only (209-byte tail)
-    public static final byte INS_GET_PERSONALIZATION = (byte) 0x34;  // CLA 0x00 only (159-byte response)
+    public static final byte INS_GET_PERSONALIZATION = (byte) 0x34;  // CLA 0x00 only (159 bytes, or 224 with P1 0x02)
     public static final byte INS_GET_RECEIVE_STATE = (byte) 0x35;    // CLA 0x00 or 0x84
     public static final byte INS_GET_LAST_TRANSFER = (byte) 0x36;    // CLA 0x00 only (132-byte response)
 
@@ -57,6 +58,19 @@ public class Constants {
     public static final byte INS_GET_USER_VERIFICATION = (byte) 0x39; // CLA 0x00 or 0x84 (4-byte response)
     public static final byte INS_SET_SIGN_IN_POLICY = (byte) 0x3A;    // P1 on / off; user PIN verified
     public static final byte INS_CHANGE_USER_PIN = (byte) 0x3B;       // new user PIN; user PIN verified
+
+    // P-384 authentication key and issuer (applet 0.5, docs/pqc-p384.md)
+    public static final byte INS_GET_AUTH_KEY = (byte) 0x3C;          // CLA 0x00 only (P1 key: 170 bytes, P1 proof: 104 bytes)
+    public static final byte INS_SIGN_AUTH_384 = (byte) 0x3D;         // P1 plain / PIN proof; SIGN_AUTH with the P-384 key
+
+    // GET_AUTH_KEY parts (P1)
+    public static final byte P1_AUTH_KEY_KEY = (byte) 0x00;           // format(1) ‖ authPub(97) ‖ bindingSig(72)
+    public static final byte P1_AUTH_KEY_PROOF = (byte) 0x01;         // proofSig(104)
+
+    // GET_PERSONALIZATION layouts (P1). Any value but WIDE is the legacy layout:
+    // applets before 0.5 never looked at P1.
+    public static final byte P1_PERSONALIZATION_LEGACY = (byte) 0x00;
+    public static final byte P1_PERSONALIZATION_WIDE = (byte) 0x02;
 
     // SIGN_AUTH forms (P1). Any value but PIN_PROOF is the plain form: applets
     // before 0.4 never looked at P1, and terminals in the field may send anything.
@@ -73,6 +87,7 @@ public class Constants {
     public static final byte UV_POLICY_SIGN_IN_PIN = (byte) 0x01;       // sign-in needs the user PIN verified
     public static final byte UV_POLICY_SIGN_IN_PIN_FIXED = (byte) 0x02; // set at install: cannot be turned off
     public static final byte UV_POLICY_PIN_PROVISIONED = (byte) 0x04;   // a user PIN was provisioned: PIN proofs are possible
+    public static final byte UV_POLICY_AUTH_KEY = (byte) 0x08;          // the card holds a P-384 authentication key (SIGN_AUTH_384)
     public static final byte UV_SESSION_PIN_VERIFIED = (byte) 0x01;     // the user PIN is verified in this session
 
     // SIGN_SEP10 parts (P1)
@@ -134,7 +149,7 @@ public class Constants {
     public static final short XFER_MESSAGE_LENGTH = 89;      // tag(12) ‖ version(1) ‖ programId(16) ‖ signable(60)
     public static final short CERT_MESSAGE_LENGTH = 114;     // tag(12) ‖ version(1) ‖ programId(16) ‖ accountId(16) ‖ currency(4) ‖ pubkey(65)
     public static final short PERSONALIZE_IDENTITY_LENGTH = 40; // accountId(16) ‖ currency(4) ‖ programId(16) ‖ initialReceiveCounter(4)
-    public static final short PERSONALIZE_STAGE_LENGTH = 177;   // identity(40) ‖ issuerPubKey(65) ‖ spare
+    public static final short PERSONALIZE_STAGE_LENGTH = 177;   // identity(40) ‖ issuerPubKey(65 or 97) ‖ spare
     public static final short PERSONALIZATION_LENGTH = 159;  // state(1) ‖ flags(1) ‖ programId(16) ‖ currency(4) ‖ issuerPubKey(65) ‖ cardCert(72)
     public static final short RECEIVE_STATE_LENGTH = 36;     // lastReceiveCounter(4) ‖ lastReceiveDigest(32)
     public static final short LAST_TRANSFER_LENGTH = 132;    // lastSentSignable(60) ‖ lastSentSig(72)
@@ -142,8 +157,25 @@ public class Constants {
     public static final short PROGRAM_BLOCK_LENGTH = 81;     // install TLV: programId(16) ‖ issuerPubKey(65)
     public static final short KEY_DIVERSIFICATION_LENGTH = 10;
     public static final byte TRANSFER_PROTOCOL_VERSION = (byte) 0x01;
-    public static final byte CERT_VERSION = (byte) 0x01;
+    public static final byte CERT_VERSION = (byte) 0x01;       // certificate of a P-256 issuer (ECDSA / SHA-256)
     public static final short MAX_COUNTER_JUMP = (short) 1024;
+
+    // P-384 authentication key and issuer (applet 0.5, docs/pqc-p384.md)
+    public static final short P384_PUB_KEY_LENGTH = 97;        // 04 ‖ X(48) ‖ Y(48)
+    public static final short MAX_SIG_LENGTH_384 = 104;        // DER ECDSA P-384 signature, and its zero-padded slot
+    public static final byte CERT_VERSION_P384 = (byte) 0x02;  // certificate of a P-384 issuer (ECDSA / SHA-384)
+    public static final byte ISSUER_ALG_NONE = (byte) 0x00;    // no issuer key bound yet
+    public static final byte ISSUER_ALG_P256 = (byte) 0x01;
+    public static final byte ISSUER_ALG_P384 = (byte) 0x02;
+    public static final short PERSONALIZATION_WIDE_LENGTH = 224;      // state(1) ‖ flags(1) ‖ programId(16) ‖ currency(4) ‖ issuerAlg(1) ‖ issuerPubKey(97 slot) ‖ cardCert(104 slot)
+    public static final short TRANSFER_RESPONSE_LENGTH_P384 = 241;    // sig(72) ‖ pubkey(65) ‖ cardCert(104), under a P-384 issuer
+    public static final short PROGRAM_BLOCK_LENGTH_P384 = 113;        // install TLV: programId(16) ‖ issuerPubKey(97)
+    public static final short AUTH_KEY_RESPONSE_LENGTH = 170;         // format(1) ‖ authPub(97) ‖ bindingSig(72)
+    public static final byte AUTH_KEY_FORMAT = (byte) 0x01;
+    public static final short AKEY_BINDING_MESSAGE_LENGTH = 142;      // tag(12) ‖ 0x01 ‖ accountId(16) ‖ cardId(16) ‖ authPub(97)
+    public static final short AKEY_PROOF_MESSAGE_LENGTH = 110;        // tag(12) ‖ 0x02 ‖ accountId(16) ‖ cardId(16) ‖ ecPub(65)
+    public static final byte AKEY_BINDING_VERSION = (byte) 0x01;
+    public static final byte AKEY_PROOF_VERSION = (byte) 0x02;
 
     // Stellar key / SEP-10 lengths and versions
     public static final short ED25519_PUB_KEY_LENGTH = 32;
@@ -196,6 +228,7 @@ public class Constants {
     public static final short SW_ERROR_TRANSFER_COUNTER_JUMP = 0x623A;
     public static final short SW_ERROR_PROGRAM_ALREADY_BOUND = 0x623B;
     public static final short SW_ERROR_STELLAR_KEY_MISSING = 0x623C;
+    public static final short SW_ERROR_AUTH_KEY_MISSING = 0x623D;
     public static final short SW_ERROR_SEP10_MALFORMED = 0x6240;
     public static final short SW_ERROR_SEP10_SEQUENCE_NOT_ZERO = 0x6241;
     public static final short SW_ERROR_SEP10_NOT_MANAGE_DATA = 0x6242;

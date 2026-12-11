@@ -30,9 +30,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 internal class SimCard(
     val issuer: TestIssuer = TestIssuer(),
     val accountUuid: String = "10000000-0000-4000-8000-000000000006",
-    val balance: Long = 0
+    val balance: Long = 0,
+    /** The card's hardware; null is the default model, which has P-384 (so the card has an authentication key). */
+    platform: com.impala.jcardsim.jc31.CardPlatform? = null
 ) {
-    val card: PersonalizedCard = personalizedCard(issuer, UuidBytes.parse(accountUuid))
+    val card: PersonalizedCard = personalizedCard(issuer, UuidBytes.parse(accountUuid), platform = platform)
 
     init {
         if (balance > 0) fund(card, issuer.externalSender(UuidBytes.parse("20000000-0000-4000-8000-000000000007")), balance, 1_700_000_000L)

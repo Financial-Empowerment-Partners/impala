@@ -318,4 +318,90 @@ class CardDoctorTest {
             assertTrue("$facts", checks.none { it.status == CheckStatus.FAIL })
         }
     }
+
+    // ── applet 0.5: the P-384 authentication key and P-384 issuers (docs/pqc-p384.md §4-5) ──
+
+    @Test
+    fun `a card with a cross-signed authentication key passes, after the Stellar key check`() {
+        val checks = CardDoctor.run(input())
+        val auth = checks.single { it.id == CheckId.AUTH_KEY }
+        assertEquals(CheckStatus.PASS, auth.status)
+        assertEquals(R.string.lab_doc_auth_ok, auth.detailRes)
+        assertTrue(CheckId.AUTH_KEY.needsApplet)
+        val order = checks.map { it.id }
+        assertEquals(order.indexOf(CheckId.STELLAR_KEY) + 1, order.indexOf(CheckId.AUTH_KEY))
+        assertTrue(order.indexOf(CheckId.AUTH_KEY) < order.indexOf(CheckId.ISSUER_MATCHES_BRIDGE))
+    }
+
+    @Test
+    fun `a card without the key is informed, never failed - old applet, hardware without P-384, not personalized`() {
+        fun auth(insp: com.payala.impala.card.CardInspection) =
+            CardDoctor.run(DoctorInput(reader = ReaderState.NFC_ENABLED, inspection = insp, exchanges = insp.exchanges)).single { it.id == CheckId.AUTH_KEY }
+
+        // applet 0.5 on hardware without P-384: asked, and it has none
+        val plain = SimCard(platform = com.impala.jcardsim.jc31.CardPlatform.JC305_NO_P384).inspect()
+        auth(plain).let {
+            assertEquals(CheckStatus.INFO, it.status)
+            assertEquals(R.string.lab_doc_auth_none, it.detailRes)
+        }
+        // an applet before 0.5 is not asked
+        auth(syntheticInspection()).let {
+            assertEquals(CheckStatus.INFO, it.status)
+            assertEquals(R.string.lab_doc_auth_old_applet, it.detailRes)
+            assertEquals(1, it.detailArgs.size)
+        }
+        // initialized, not personalized: the key exists, the cross-signatures do not yet
+        val fresh = com.impala.simulator.SimulatorBibo().also { com.impala.sdk.ImpalaSDK(it).setSeed() }
+        val unbound = com.payala.impala.demo.offMain {
+            com.payala.impala.card.ImpalaCardSession.fromBibo(fresh, readOnly = true).use { com.payala.impala.card.CardInspector.inspect(it) }
+        }
+        auth(unbound).let {
+            assertEquals(CheckStatus.SKIP, it.status)
+            assertEquals(R.string.lab_doc_auth_unbound, it.detailRes)
+        }
+    }
+
+    @Test
+    fun `a card of a P-384 issuer verifies as a version-2 certificate, under its own key and the bridge's 194-hex key`() {
+        val p384 = SimCard(issuer = TestIssuer.p384())
+        val insp = p384.inspect()
+        assertEquals(194, p384.issuerPubHex.length)
+        val checks = CardDoctor.run(
+            DoctorInput(
+                reader = ReaderState.NFC_ENABLED, inspection = insp, exchanges = insp.exchanges,
+                issuer = IssuerFacts.Known(p384.programIdHex, p384.issuerPubHex, "p384")
+            )
+        ).associateBy { it.id }
+        val own = checks.getValue(CheckId.CERT_CARD_ISSUER)
+        assertEquals(CheckStatus.PASS, own.status)
+        assertEquals(R.string.lab_doc_cert_card_ok_p384, own.detailRes)
+        assertEquals(CheckStatus.PASS, checks.getValue(CheckId.CERT_BRIDGE_KEY).status)
+        assertEquals(CheckStatus.PASS, checks.getValue(CheckId.ISSUER_MATCHES_BRIDGE).status)
+        assertEquals(CheckStatus.PASS, checks.getValue(CheckId.AUTH_KEY).status)
+        // the P-256 card of the other tests says version 1
+        assertEquals(R.string.lab_doc_cert_card_ok, run(input()).getValue(CheckId.CERT_CARD_ISSUER).detailRes)
+    }
+
+    @Test
+    fun `a card of one curve under a bridge key of the other fails and says which is which`() {
+        // this P-256 card, a bridge whose issuer key is P-384 (same program id: the key was rotated)
+        val bridgeKey = com.impala.sdk.flows.Hex.encode(TestIssuer.p384().pub65)
+        val cert = run(input(issuer = IssuerFacts.Known(sim.programIdHex, bridgeKey, "p384"))).getValue(CheckId.CERT_BRIDGE_KEY)
+        assertEquals(CheckStatus.FAIL, cert.status)
+        assertEquals(R.string.lab_doc_cert_bridge_other_curve, cert.detailRes)
+        assertEquals(listOf("P-256", "P-384"), cert.detailArgs)
+        assertEquals(R.string.lab_doc_issuer_mismatch_fix, cert.remedyRes)
+
+        // and the reverse; the curve is told from the key, not from an `alg` an older bridge does not send
+        val p384 = SimCard(issuer = TestIssuer.p384()).inspect()
+        val reverse = CardDoctor.run(
+            DoctorInput(reader = ReaderState.NFC_ENABLED, inspection = p384, exchanges = p384.exchanges, issuer = IssuerFacts.Known(null, sim.issuerPubHex))
+        ).single { it.id == CheckId.CERT_BRIDGE_KEY }
+        assertEquals(CheckStatus.FAIL, reverse.status)
+        assertEquals(listOf("P-384", "P-256"), reverse.detailArgs)
+
+        // same curve, another key: the plain refusal, as before
+        val other = run(input(issuer = IssuerFacts.Known(sim.programIdHex, com.impala.sdk.flows.Hex.encode(TestIssuer().pub65)))).getValue(CheckId.CERT_BRIDGE_KEY)
+        assertEquals(R.string.lab_doc_cert_bridge_bad, other.detailRes)
+    }
 }

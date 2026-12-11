@@ -39,7 +39,8 @@ import org.objectweb.asm.Opcodes;
  * calls the hook in {@code Jc31}, which refuses or falls through to the
  * original:</p>
  * <ul>
- *   <li>{@code Signature.getInstance(byte, byte, byte, boolean)};</li>
+ *   <li>{@code Signature.getInstance(byte, boolean)} and
+ *       {@code Signature.getInstance(byte, byte, byte, boolean)};</li>
  *   <li>{@code KeyAgreement.getInstance(byte, boolean)};</li>
  *   <li>{@code MessageDigest.getInstance(byte, boolean)};</li>
  *   <li>{@code KeyBuilder.buildKey(byte, short, boolean)};</li>
@@ -270,6 +271,11 @@ public final class Jc31Patcher {
     }
 
     static byte[] patchSignature(byte[] original) {
+        // The two-argument factory first: an applet names an optional algorithm
+        // (ALG_ECDSA_SHA_384) through it, and the card must be asked. Its kept
+        // copy shares the name jcardsimGetInstance with the four-argument one
+        // renamed below; the two differ in their descriptors.
+        original = route(original, new Hook("getInstance", "(BZ)Ljavacard/security/Signature;", "signature"));
         ClassReader reader = new ClassReader(original);
         ClassWriter writer = new ClassWriter(reader, 0);
         final boolean[] renamed = {false};

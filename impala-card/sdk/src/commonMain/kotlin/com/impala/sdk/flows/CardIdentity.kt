@@ -3,6 +3,7 @@ package com.impala.sdk.flows
 import com.impala.sdk.Constants
 import com.impala.sdk.ImpalaSDK
 import com.impala.sdk.apdu4j.CommandAPDU
+import com.impala.sdk.models.AuthCardKey
 import com.impala.sdk.models.CardPersonalization
 import com.impala.sdk.models.ImpalaException
 import com.impala.sdk.models.ImpalaVersion
@@ -10,7 +11,7 @@ import com.impala.sdk.models.ImpalaVersion
 /**
  * Everything a client needs to know about a tapped card before driving a flow,
  * read with four non-mutating commands (GET_VERSION, GET_PERSONALIZATION,
- * GET_USER_DATA, GET_EC_PUB_KEY).
+ * GET_USER_DATA, GET_EC_PUB_KEY) and, on applet 0.5 or later, GET_AUTH_KEY.
  */
 class CardIdentity(
     val version: ImpalaVersion,
@@ -22,7 +23,14 @@ class CardIdentity(
     val pubKey: ByteArray,
     val personalization: CardPersonalization,
     /** The cardholder name stored on the card (UTF-8 after the two UUIDs of GET_USER_DATA); display only. */
-    val fullName: String = ""
+    val fullName: String = "",
+    /**
+     * The card's P-384 authentication key with its two cross-signatures
+     * (applet 0.5, `docs/pqc-p384.md` §4), or null: an older applet, or a
+     * platform without P-384. A card that has one signs in with both keys
+     * (`CardAuthFlow.signBoth`).
+     */
+    val authKey: AuthCardKey? = null
 ) {
     /** Lowercase dashed account UUID. */
     val accountUuid: String get() = UuidBytes.format(accountId)
@@ -55,6 +63,12 @@ class CardIdentity(
      * with `ImpalaSDK.getStellarKey`.
      */
     val hasStellarKey: Boolean get() = personalization.stellarKey
+
+    /** True when the card holds a P-384 authentication key (see [authKey]). */
+    val hasAuthKey: Boolean get() = authKey != null
+
+    /** The bridge's `auth_pubkey` wire form: 194 lowercase hex chars, or null without the key. */
+    val authPubKeyHex: String? get() = authKey?.let { Hex.encode(it.publicKey) }
 
     /** Fails with the typed error unless the card can sign (personalized, not terminated). */
     fun requirePersonalized(): CardIdentity {
@@ -92,9 +106,11 @@ class CardIdentity(
             if (pubKey.size != 65 || pubKey[0] != 0x04.toByte()) {
                 throw ImpalaException("GET_EC_PUB_KEY returned ${pubKey.size} bytes, expected a 65-byte uncompressed point")
             }
+            // GET_AUTH_KEY exists from applet 0.5 on; an older card is not asked.
+            val authKey = if (version.major > 0 || version.minor >= 5) sdk.getAuthKey() else null
             CardIdentity(
                 version, userData.copyOfRange(0, 16), userData.copyOfRange(16, 32), pubKey, personalization,
-                userData.copyOfRange(32, userData.size).decodeToString()
+                userData.copyOfRange(32, userData.size).decodeToString(), authKey
             )
         }
     }

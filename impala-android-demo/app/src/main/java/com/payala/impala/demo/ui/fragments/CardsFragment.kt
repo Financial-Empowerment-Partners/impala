@@ -161,7 +161,11 @@ class CardsFragment : Fragment(R.layout.fragment_cards) {
         when (event) {
             is Event.Registered -> {
                 if (tap != null && tap.isActive) tap.succeeded(R.string.tap_done_registered)
-                else main?.snackbar(getString(R.string.card_registered))
+                else if (!event.authKey.isFailure) main?.snackbar(getString(R.string.card_registered))
+                // The card is registered; its P-384 sign-in key is not (yet). Said, not hidden.
+                if (event.authKey.isFailure) {
+                    main?.snackbar(getString(R.string.card_registered_auth_key_pending, event.authKey.describe()))
+                }
             }
             is Event.Refused -> outcome(refusalMessage(event))
             is Event.BridgeRefused -> outcome(event.message)

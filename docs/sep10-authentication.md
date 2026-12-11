@@ -216,7 +216,7 @@ The networks stay apart through separate hosts, separate keys, and the passphras
 
 `handlers::sep10_auth::public_router()` holds **exactly** these three routes: GET `/.well-known/stellar.toml`, GET `/auth/sep10`, POST `/auth/sep10`. Inside, it applies:
 
-- `RequestBodyLimitLayer(16 KiB)`;
+- `RequestBodyLimitLayer(24 KiB)`;
 - its own `TimeoutLayer(10 s, 408)`;
 - an outer `CorsLayer::new().allow_origin(Any).allow_methods([GET, POST, OPTIONS]).allow_headers([CONTENT_TYPE, AUTHORIZATION])`, never with `allow_credentials`.
 

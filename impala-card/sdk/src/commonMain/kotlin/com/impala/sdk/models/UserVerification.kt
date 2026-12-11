@@ -20,11 +20,18 @@ class UserVerification(
     /** The user PIN is verified in the current session. */
     val pinVerified: Boolean,
     /** Tries left before the user PIN blocks (0 = blocked). */
-    val userPinTriesLeft: Int
+    val userPinTriesLeft: Int,
+    /**
+     * The card holds a P-384 authentication key (policy bit `0x08`, applet
+     * 0.5, `docs/pqc-p384.md` §4.2): at sign-in it signs with SIGN_AUTH and
+     * with SIGN_AUTH_384, PIN proofs included, and a server that has the key
+     * registered counts the P-384 signature only.
+     */
+    val authKey: Boolean = false
 ) {
     override fun toString(): String =
         "UserVerification(signInPinRequired=$signInPinRequired, fixed=$signInPinFixed, " +
-            "provisioned=$pinProvisioned, verified=$pinVerified, triesLeft=$userPinTriesLeft)"
+            "provisioned=$pinProvisioned, verified=$pinVerified, triesLeft=$userPinTriesLeft, authKey=$authKey)"
 
     companion object {
         const val RESPONSE_LENGTH: Int = 4
@@ -42,7 +49,8 @@ class UserVerification(
                 signInPinFixed = policy and Constants.UV_POLICY_SIGN_IN_PIN_FIXED.toInt() != 0,
                 pinProvisioned = policy and Constants.UV_POLICY_PIN_PROVISIONED.toInt() != 0,
                 pinVerified = session and Constants.UV_SESSION_PIN_VERIFIED.toInt() != 0,
-                userPinTriesLeft = data[2].toInt() and 0xFF
+                userPinTriesLeft = data[2].toInt() and 0xFF,
+                authKey = policy and Constants.UV_POLICY_AUTH_KEY.toInt() != 0
             )
         }
     }

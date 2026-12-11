@@ -110,7 +110,8 @@ Three things decide whether a CAP runs on a card:
    vendor's choice, so the applet finds out at install.
 
 The build fixes the first two per variant. The third is the card's, and the
-applet is written so that a missing piece costs the Stellar key and nothing
+applet is written so that a missing piece costs the feature built on it (the
+Stellar key, or P-384: the authentication key and P-384 issuers) and nothing
 else.
 
 ### What each CAP needs from the card
@@ -122,9 +123,10 @@ else.
 | Converted for (`targetsdk`) | 3.0.5 | 3.0.5 | 3.1.0 |
 | Imports `javacard.framework` / `javacard.security` / `javacardx.crypto` | 1.6 / 1.6 / 1.6 | 1.6 / 1.6 / 1.6 | 1.8 / 1.7 / 1.7 |
 | CAP file format | 2.1 | 2.1 | 2.3 |
-| Size (applet 0.4, testnet AIDs) | 22.6 KB | 18.3 KB | 19.5 KB |
+| Size (applet 0.5, testnet AIDs) | 24.8 KB | 20.5 KB | 21.6 KB |
 | Transient memory | 1,896 bytes | 739 bytes | 1,415 bytes |
 | Stellar key and SEP-10 | yes | no | yes |
+| P-384 authentication key, P-384 issuers | where the card has P-384 | where the card has P-384 | where the card has P-384 |
 
 No CAP imports anything else (`java.lang` 1.0 aside): not the GlobalPlatform
 API (the secure channel is the applet's own SCP03), not `javacardx.apdu`
@@ -136,7 +138,13 @@ The transient memory is 739 bytes for the legacy functions (560 cleared on
 reset, two of them the validated flags of the PIN objects, and 179 cleared on
 deselect), 676 more for the SEP-10 challenge stage, and 481 more for the
 software engine's work area. The simulator books every transient allocation
-of a card, and `CardHardwareInteropTest` pins these numbers.
+of a card, and `CardHardwareInteropTest` pins these numbers. P-384 (applet
+0.5) adds no transient memory: the authentication key signs into the buffer
+the applet already has. It adds persistent memory only: on a card with P-384,
+two 384-bit key pairs' worth of key objects (the authentication key pair and
+the issuer public key), one `Signature` object and two signature slots (72
+and 104 bytes); on every card, 32 bytes for the wider certificate slot and one
+byte for the issuer's curve.
 
 ### Algorithms asked for at install
 
@@ -153,6 +161,20 @@ channel:
 
 None of that is newer than the JavaCard 3.0.1 API: `buildJavacardLegacy`
 converts the `none` variant for 3.0.1 (see "The API levels").
+
+Every variant, optionally, for the P-384 authentication key (`SIGN_AUTH_384`)
+and P-384 issuers (applet 0.5, [`docs/pqc-p384.md`](../docs/pqc-p384.md)):
+
+| Need | JavaCard API | Notes |
+|---|---|---|
+| ECDSA over P-384 with SHA-384 | `Signature.ALG_ECDSA_SHA_384` | In the API since 3.0.1, optional on cards |
+| 384-bit prime-field EC keys with the curve's parameters set by the applet, and key generation | `KeyBuilder.TYPE_EC_FP_PRIVATE` / `TYPE_EC_FP_PUBLIC` at `LENGTH_EC_FP_384`, `KeyPair.genKeyPair()` | In the API since 3.0.1, optional on cards |
+
+Both are asked for once, at install, after everything else has its memory. A
+card that refuses either has no authentication key and takes no P-384 issuer;
+nothing else changes. At `INITIALIZE` the new key signs and verifies one fixed
+message before the card relies on it (the signature never leaves the card); a
+key that fails leaves the card without an authentication key in the same way.
 
 The `soft` engine, in addition:
 
@@ -183,6 +205,7 @@ signature and signs one that verifies.
 |---|---|
 | The card's API is older than the CAP's (`native` on a 3.0.5 card, `soft` or `none` on a 3.0.4 card) | The card refuses to **load** the CAP. Load the variant for that platform |
 | The API is there, but an algorithm of the engine is not, its self-test fails, or the card has no memory left for the challenge stage | The applet **installs as a legacy card**: flag `0x80` of `GET_PERSONALIZATION` is clear, `GET_STELLAR_KEY` answers `0x623C`, and `SIGN_AUTH` and transfers work as on applet 0.2 |
+| The card has no P-384 (`ALG_ECDSA_SHA_384` or 384-bit EC keys refused at install, or no memory left for them) | The applet **installs without P-384**: bit `0x08` of the `GET_USER_VERIFICATION` policy byte is clear, `GET_AUTH_KEY` and `SIGN_AUTH_384` answer `0x623D`, a 97-byte issuer key is refused with `0x623D`, and everything else works as on applet 0.4 (the card signs in with `SIGN_AUTH`) |
 | An algorithm every variant needs is missing | The install fails |
 
 A card that has its Stellar key says which engine made it: the first byte of
@@ -199,7 +222,7 @@ CAPs themselves.
 
 | JavaCard Classic | `framework` / `security` / `crypto` | What the applet uses from it | In this build |
 |---|---|---|---|
-| 3.0.1 | 1.4 / 1.4 / 1.4 | everything but the Stellar key | `buildJavacardLegacy`: `ImpalaApplet-legacy.cap`, without a Stellar key (18,192 bytes). Converts and verifies; not built in CI and not tested on a card |
+| 3.0.1 | 1.4 / 1.4 / 1.4 | everything but the Stellar key (P-384 included: `ALG_ECDSA_SHA_384` and `LENGTH_EC_FP_384` are 3.0.1 API) | `buildJavacardLegacy`: `ImpalaApplet-legacy.cap`, without a Stellar key (20,959 bytes). Converts and verifies; not built in CI and not tested on a card |
 | 3.0.4 | 1.5 / 1.5 / 1.5 | nothing more | not targeted |
 | 3.0.5 | 1.6 / 1.6 / 1.6 | `KeyAgreement.ALG_EC_SVDP_DH_PLAIN_XY` | `soft` (default), `none` |
 | 3.1 | 1.8 / 1.7 / 1.7 | `NamedParameterSpec`, `XECKey`, `KeyBuilder.buildXECKey`, `Signature.SIG_CIPHER_EDDSA` | `native` |
@@ -286,10 +309,17 @@ their lesser relatives:
 |---|---|---|---|
 | `jc305` | a JavaCard 3.0.5 card with everything the software engine needs | Stellar key, software engine | does not load |
 | `jc305-no-xy`, `-fixed-curves`, `-wrong-curve-math`, `-no-sha512`, `-no-aes256`, `-small-ram`, `-tight-ram` | a JavaCard 3.0.5 card lacking one piece | legacy card | does not load |
+| `jc305-no-p384` | a JavaCard 3.0.5 card without P-384 | Stellar key, software engine; no authentication key | does not load |
 | `jc31`, `jc31-sha512` | a JavaCard 3.1 card with EdDSA under one digest constant or the other | Stellar key, software engine | Stellar key, platform EdDSA |
 | `jc32` | a JavaCard 3.2 card with EdDSA under the generic and the per-curve cipher | Stellar key, software engine | Stellar key, platform EdDSA |
 | `jc32-per-curve` | a JavaCard 3.2 card with Ed25519 under the 3.2 cipher only | Stellar key, software engine | Stellar key, platform EdDSA |
 | `jc32-no-eddsa`, `jc32-no-key-import` | a JavaCard 3.2 card whose EdDSA is absent, or cannot be proven by the self-test | Stellar key, software engine | legacy card |
+| `jc32-no-p384` | a JavaCard 3.2 card without P-384 | Stellar key, software engine; no authentication key | Stellar key, platform EdDSA; no authentication key |
+
+P-384 is independent of the level and of the Ed25519 engine: every model but
+the two `-no-p384` ones has it, and on those every CAP gives a card with a
+P-384 authentication key (`SIGN_AUTH_384`, next to `SIGN_AUTH`) that accepts a P-384 issuer. The
+two `-no-p384` models are the cards that install without it.
 
 Every cell is a test on the real applet (`CardHardwareInteropTest`). The
 `none` CAP gives a legacy card wherever it is loaded (tested on a card of each
@@ -310,8 +340,10 @@ against RFC 8032 and the JDK, and each of its primitives is taken away in turn
 to show the legacy card that results; on the 3.1 and 3.2 models the native
 engine is tested with EdDSA under each constant, not pure in one or both
 directions, without key import, or absent; all three CAPs are converted and
-verified off-card in CI, and their load matrix is checked there. **No physical
-card of any level has run applet 0.3 or 0.4.** A card model is a description of what
+verified off-card in CI, and their load matrix is checked there; P-384 is
+tested on every model with the JDK as the oracle, and taken away on the two
+`-no-p384` models. **No physical
+card of any level has run applet 0.3, 0.4 or 0.5.** A card model is a description of what
 a platform may do, not a product: which real cards behave like which model is
 not known yet, and `scardutil/` is the tool for finding out.
 
@@ -391,6 +423,21 @@ export IMPALA_OPERATOR_TOKEN=<bearer>        # admin / key-custodian: the certif
   instead uses a throwaway local issuer for **login-only** pilot cards: it prints
   a banner, the card is never redeemable, and it is refused against a pubnet
   bridge.
+- **The issuer key may be P-384** (`alg` = `p384` in `GET /card-issuer`, a
+  194-hex key; `--test-issuer-alg p384` for the throwaway issuer). The key's
+  length decides the certificate the tool checks and the card verifies:
+  version `0x02`, ECDSA/SHA-384, up to 104 bytes. Such an issuer is refused
+  for an applet older than 0.5 before anything is certified, and a 0.5 card
+  without P-384 refuses the key itself (`0x623D`).
+- **The card's keys are registered last.** After the read-back the tool reads
+  the card's Stellar key and registers it (`PUT /card/stellar-key`), then its
+  P-384 authentication key (`GET_AUTH_KEY`, `PUT /card/auth-key`), each with
+  the two cross-signatures the card made at PERSONALIZE, checked here first.
+  Neither failure undoes an issued card or locks it out, and a re-run repeats
+  both: without its Stellar key registered a card signs in with the legacy
+  challenge, and without its authentication key registered the bridge goes by
+  the card's P-256 signature (a card with the key always sends both). The
+  record gains `issuer_alg=` and, for a card with the key, `auth_pubkey=`.
 - **Per-card SCP03 keys** (open decision OD-3, recommended option): ENC/MAC/DEK =
   `AES-CMAC(KMK, cardId ‖ "IMPALA-SCP03-" ‖ label)`. The KMK never reaches the
   bridge or a phone; the tool re-derives keys on demand and stores nothing.
@@ -418,10 +465,11 @@ export IMPALA_OPERATOR_TOKEN=<bearer>        # admin / key-custodian: the certif
 - Exit codes: 0 done, 1 refused by the card or the bridge, 2 usage. Data on
   stdout, notices on stderr.
 
-`GET_VERSION` (10 bytes: `major2 minor2 rev2 hash4`) reports `0.4`: applet 0.2
-brought the certified transfer protocol, 0.3 the Stellar key, and 0.4
+`GET_VERSION` (10 bytes: `major2 minor2 rev2 hash4`) reports `0.5`: applet 0.2
+brought the certified transfer protocol, 0.3 the Stellar key, 0.4
 cardholder verification for sign-in (the PIN proof and the sign-in PIN policy,
-`docs/mfa-card-pin-biometrics.md`).
+`docs/mfa-card-pin-biometrics.md`), and 0.5 P-384: the card's authentication
+key and P-384 issuer keys ([`docs/pqc-p384.md`](../docs/pqc-p384.md)).
 
 ## Threat-scoped claim
 

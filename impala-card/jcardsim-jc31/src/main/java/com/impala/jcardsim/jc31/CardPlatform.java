@@ -22,7 +22,8 @@ import javacard.framework.SystemException;
  * {@code SIG_CIPHER_EDDSA_ED25519} that 3.2 adds), and, on a JavaCard 3.0.5
  * card, whether the primitives of the software Ed25519 engine are there (ECDH
  * that returns both coordinates, custom curve parameters, SHA-512, a 256-bit
- * AES key object, enough transient memory). A {@code CardPlatform} says which
+ * AES key object, enough transient memory), and, at any level, whether it has
+ * P-384 (the applet's authentication key and P-384 issuers). A {@code CardPlatform} says which
  * of those a simulated card has, and the patched jcardsim classes of this
  * module ask it before they answer an applet.</p>
  *
@@ -123,6 +124,7 @@ public final class CardPlatform {
     private final CustomCurves customCurves;
     private final boolean sha512;
     private final boolean aes256Keys;
+    private final boolean ecFp384;
     private final int transientResetBytes;
     private final int transientDeselectBytes;
 
@@ -140,6 +142,7 @@ public final class CardPlatform {
         customCurves = b.customCurves;
         sha512 = b.sha512;
         aes256Keys = b.aes256Keys;
+        ecFp384 = b.ecFp384;
         transientResetBytes = b.transientResetBytes;
         transientDeselectBytes = b.transientDeselectBytes;
     }
@@ -214,6 +217,15 @@ public final class CardPlatform {
         return aes256Keys;
     }
 
+    /**
+     * P-384: 384-bit EC key objects ({@code KeyBuilder.LENGTH_EC_FP_384}) and
+     * {@code Signature.ALG_ECDSA_SHA_384}. Optional at every JavaCard level; a
+     * card without it refuses both ({@code CryptoException.NO_SUCH_ALGORITHM}).
+     */
+    public boolean ecFp384() {
+        return ecFp384;
+    }
+
     /** Bytes of {@code CLEAR_ON_RESET} transient memory one applet instance may take; -1 for no limit. */
     public int transientResetBytes() {
         return transientResetBytes;
@@ -250,6 +262,7 @@ public final class CardPlatform {
         b.customCurves = customCurves;
         b.sha512 = sha512;
         b.aes256Keys = aes256Keys;
+        b.ecFp384 = ecFp384;
         b.transientResetBytes = transientResetBytes;
         b.transientDeselectBytes = transientDeselectBytes;
         return b;
@@ -269,6 +282,7 @@ public final class CardPlatform {
         private CustomCurves customCurves = CustomCurves.SUPPORTED;
         private boolean sha512 = true;
         private boolean aes256Keys = true;
+        private boolean ecFp384 = true;
         private int transientResetBytes = -1;
         private int transientDeselectBytes = -1;
 
@@ -337,6 +351,12 @@ public final class CardPlatform {
 
         public Builder aes256Keys(boolean present) {
             aes256Keys = present;
+            return this;
+        }
+
+        /** Whether the card has P-384: 384-bit EC keys and ECDSA with SHA-384. */
+        public Builder ecFp384(boolean present) {
+            ecFp384 = present;
             return this;
         }
 
@@ -414,6 +434,15 @@ public final class CardPlatform {
             .description("JavaCard 3.0.5 card with 1024 bytes of deselect-transient memory: the Ed25519 engine fits, the SEP-10 challenge stage does not")
             .transientMemory(-1, 1024).build();
 
+    /**
+     * JavaCard 3.0.5 without P-384 (384-bit EC keys and ECDSA with SHA-384):
+     * the applet has no authentication key and takes no P-384 issuer, and is
+     * otherwise the card {@link #JC305} is.
+     */
+    public static final CardPlatform JC305_NO_P384 = JC305.toBuilder("jc305-no-p384")
+            .description("JavaCard 3.0.5 card without P-384 (384-bit EC keys, Signature.ALG_ECDSA_SHA_384)")
+            .ecFp384(false).build();
+
     /** A JavaCard 3.1 card: EdDSA as {@code SIG_CIPHER_EDDSA} with {@code ALG_NULL}, and all of JC305. */
     public static final CardPlatform JC31 = builder("jc31", Level.JC31)
             .description("JavaCard 3.1 card: EdDSA as SIG_CIPHER_EDDSA with MessageDigest.ALG_NULL")
@@ -442,6 +471,11 @@ public final class CardPlatform {
             .description("JavaCard 3.2 card without EdDSA (an optional algorithm); everything JavaCard 3.0.5 has is present")
             .noEdDsa().build();
 
+    /** A JavaCard 3.2 card without P-384: its own EdDSA, no authentication key. */
+    public static final CardPlatform JC32_NO_P384 = JC32.toBuilder("jc32-no-p384")
+            .description("JavaCard 3.2 card without P-384 (384-bit EC keys, Signature.ALG_ECDSA_SHA_384)")
+            .ecFp384(false).build();
+
     /** A JavaCard 3.2 card that will not load an Ed25519 private key. */
     public static final CardPlatform JC32_NO_KEY_IMPORT = JC32.toBuilder("jc32-no-key-import")
             .description("JavaCard 3.2 card that generates Ed25519 keys but refuses to load a private one")
@@ -453,9 +487,9 @@ public final class CardPlatform {
         Map<String, CardPlatform> all = new LinkedHashMap<>();
         for (CardPlatform p : new CardPlatform[] {
                 JC305, JC305_NO_XY, JC305_FIXED_CURVES, JC305_WRONG_CURVE_MATH, JC305_NO_SHA512,
-                JC305_NO_AES256, JC305_SMALL_RAM, JC305_TIGHT_RAM,
+                JC305_NO_AES256, JC305_SMALL_RAM, JC305_TIGHT_RAM, JC305_NO_P384,
                 JC31, JC31_SHA512,
-                JC32, JC32_PER_CURVE, JC32_NO_EDDSA, JC32_NO_KEY_IMPORT}) {
+                JC32, JC32_PER_CURVE, JC32_NO_EDDSA, JC32_NO_KEY_IMPORT, JC32_NO_P384}) {
             all.put(p.name, p);
         }
         PRESETS = Collections.unmodifiableMap(all);

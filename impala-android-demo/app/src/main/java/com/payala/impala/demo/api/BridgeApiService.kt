@@ -89,6 +89,15 @@ interface BridgeApiService {
     @PUT("card/stellar-key")
     suspend fun setCardStellarKey(@Body request: SetCardStellarKeyRequest): CardResponse
 
+    /**
+     * Attach a card's P-384 authentication key (applet 0.5) to its existing
+     * registration. 200 when the key is registered, now or already; 400
+     * `invalid_auth_key_binding`; 404 no such card of the caller's; 409
+     * `auth_key_already_set` / `auth_key_in_use`.
+     */
+    @PUT("card/auth-key")
+    suspend fun setCardAuthKey(@Body request: SetCardAuthKeyRequest): CardResponse
+
     /** Remove a registered card by its ID. Uses `@HTTP` because DELETE with a body is non-standard. */
     @HTTP(method = "DELETE", path = "card", hasBody = true)
     suspend fun deleteCard(@Body request: DeleteCardRequest): CardResponse

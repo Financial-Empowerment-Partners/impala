@@ -42,6 +42,7 @@ async fn insert_issuer(pool: &sqlx::PgPool, version: i32, tag: u8) -> Result<u64
         .bind(point(tag))
         .bind(format!("fp{tag}"))
         .bind("admin")
+        .bind("p256")
         .execute(pool)
         .await
         .map(|r| r.rows_affected())
@@ -160,13 +161,14 @@ async fn issuer_key_rotation_keeps_one_active_key_and_the_program_identity() {
             .unwrap();
     assert_eq!((v, state.as_str()), (1, "superseded"));
 
-    let public: (i32, String, String, Option<Uuid>, Option<Vec<u8>>) =
+    // `alg` (042) is the second column of the public read.
+    let public: (i32, String, String, String, Option<Uuid>, Option<Vec<u8>>) =
         sqlx::query_as(&sql_const(PUBLIC_SRC, "CARD_ISSUER_PUBLIC_SQL"))
             .fetch_one(pool)
             .await
             .unwrap();
-    assert_eq!(public.0, 2);
-    assert_eq!(public.4.as_deref(), Some(&[7u8; 16][..]));
+    assert_eq!((public.0, public.1.as_str()), (2, "p256"));
+    assert_eq!(public.5.as_deref(), Some(&[7u8; 16][..]));
     db.finish().await;
 }
 

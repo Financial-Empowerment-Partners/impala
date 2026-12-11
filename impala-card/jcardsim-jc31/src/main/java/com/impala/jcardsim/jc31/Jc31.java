@@ -135,6 +135,14 @@ public final class Jc31 {
         }
     }
 
+    /** {@code Signature.getInstance(byte, boolean)}. */
+    public static Signature signature(byte algorithm, boolean externalAccess) throws CryptoException {
+        if (algorithm == Signature.ALG_ECDSA_SHA_384 && !CardPlatform.currentPlatform().ecFp384()) {
+            CryptoException.throwIt(CryptoException.NO_SUCH_ALGORITHM);
+        }
+        return Signature.jcardsimGetInstance(algorithm, externalAccess);
+    }
+
     public static boolean isXecKey(Key key) {
         return key instanceof XecKeyImpl;
     }
@@ -211,6 +219,12 @@ public final class Jc31 {
         boolean aes = keyType == KeyBuilder.TYPE_AES || keyType == KeyBuilder.TYPE_AES_TRANSIENT_RESET
                 || keyType == KeyBuilder.TYPE_AES_TRANSIENT_DESELECT;
         if (aes && keyLength == KeyBuilder.LENGTH_AES_256 && !platform.aes256Keys()) {
+            CryptoException.throwIt(CryptoException.NO_SUCH_ALGORITHM);
+        }
+        boolean ecFp = keyType == KeyBuilder.TYPE_EC_FP_PUBLIC || keyType == KeyBuilder.TYPE_EC_FP_PRIVATE
+                || keyType == KeyBuilder.TYPE_EC_FP_PRIVATE_TRANSIENT_RESET
+                || keyType == KeyBuilder.TYPE_EC_FP_PRIVATE_TRANSIENT_DESELECT;
+        if (ecFp && keyLength == KeyBuilder.LENGTH_EC_FP_384 && !platform.ecFp384()) {
             CryptoException.throwIt(CryptoException.NO_SUCH_ALGORITHM);
         }
         // Transient EC private keys: jcardsim has none, on any platform (its own NO_SUCH_ALGORITHM).

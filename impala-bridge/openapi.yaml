@@ -630,7 +630,7 @@ paths:
               schema: { $ref: '#/components/schemas/Sep10TokenResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '413': { description: Body over 16 KiB. }
+        '413': { description: Body over 24 KiB. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { description: Redis or database unavailable (fail closed). }
         '503': { description: Stale key ring; code `sep10_unavailable`. }
@@ -2851,6 +2851,50 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '429': { $ref: '#/components/responses/RateLimited' }
 
+  /card/auth-key:
+    put:
+      tags: [card]
+      summary: Attach a P-384 authentication key to a registered card.
+      description: |
+        For an applet 0.5 card (`docs/pqc-p384.md` §4). The card makes two
+        cross-signatures at personalization: its P-256 key signs `AKEY_A`
+        (which names the P-384 key) and the P-384 key signs `AKEY_B` (which
+        names the P-256 key). Owner only. Both are verified over messages
+        rebuilt from the caller's account, the card id and the EC key stored
+        on the card row. From the moment the key is written, `POST /auth/card`,
+        the card step-up and every PIN proof for this card are verified under
+        the P-384 key only: a P-256 signature is then a failed signature. A
+        card that already has this key answers success; a card's key is never
+        replaced. Event (only when the key is written):
+        `card.auth_key_registered {card_id}`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SetCardAuthKeyRequest' }
+      responses:
+        '200':
+          description: The key is registered (now, or already).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CardResponse' }
+        '400':
+          description: Code `invalid_auth_key_binding` — malformed fields, or the cross-signatures do not verify for this account, card and EC key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: No active card with this id belongs to the caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Code `auth_key_already_set` (the card has another authentication key) or `auth_key_in_use` (the key is active on another card).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
   /mfa:
     post:
       tags: [mfa]
@@ -3892,29 +3936,41 @@ components:
         stellar_proof_sig: { type: string, description: 'As in CreateCardRequest: 128 lowercase hex characters, the Stellar key''s Ed25519 signature over SKEY_B.' }
       required: [card_id, stellar_address, stellar_binding_sig, stellar_proof_sig]
 
+    SetCardAuthKeyRequest:
+      type: object
+      properties:
+        card_id: { type: string, description: The 32-hex id of the caller's own active card. }
+        auth_pubkey: { type: string, description: '194 lowercase hex characters: the card''s uncompressed P-384 authentication key. Once registered, the card is verified under the `signature_p384` / `pin_proof_p384` fields of a sign-in only.' }
+        auth_binding_sig: { type: string, description: 'Lowercase hex (16-144 characters) of the trimmed DER ECDSA-P256-SHA256 signature by the card EC key over AKEY_A = "IMPALA-AKEY:" ‖ 0x01 ‖ accountId(16) ‖ cardId(16) ‖ authPub(97).' }
+        auth_proof_sig: { type: string, description: 'Lowercase hex (16-208 characters) of the trimmed DER ECDSA-P384-SHA384 signature by the authentication key over AKEY_B = "IMPALA-AKEY:" ‖ 0x02 ‖ accountId(16) ‖ cardId(16) ‖ ecPub(65).' }
+      required: [card_id, auth_pubkey, auth_binding_sig, auth_proof_sig]
+
     GenerateIssuerKeyRequest:
       type: object
       properties:
         confirm_supersede: { type: string, description: Fingerprint of the active key (rotation only). }
         confirm_phrase: { type: string, description: "`replace card-issuer {network}` (rotation only)." }
+        alg: { type: string, enum: [p256, p384], default: p256, description: "The key's curve. A `p384` issuer signs version-2 certificates (ECDSA P-384 / SHA-384), which only applet 0.5 cards verify (docs/pqc-p384.md §5)." }
 
     GenerateIssuerKeyResponse:
       type: object
       properties:
         version: { type: integer }
-        public_key_hex: { type: string, description: 130-hex uncompressed P-256 point. }
+        alg: { type: string, enum: [p256, p384] }
+        public_key_hex: { type: string, description: 'The uncompressed public point: 130 hex (P-256) or 194 hex (P-384).' }
         fingerprint: { type: string }
         redemption_uuid: { type: string, format: uuid }
         program_id_hex: { type: string, description: 32 hex (16 bytes). }
         replaced: { type: boolean }
         note: { type: string }
-      required: [version, public_key_hex, fingerprint, redemption_uuid, program_id_hex, replaced, note]
+      required: [version, alg, public_key_hex, fingerprint, redemption_uuid, program_id_hex, replaced, note]
 
     IssuerKeyView:
       type: object
       properties:
         version: { type: integer }
         state: { type: string, enum: [active, superseded, revoked] }
+        alg: { type: string, enum: [p256, p384] }
         public_key_hex: { type: string }
         fingerprint: { type: string }
         generated_by: { type: string }
@@ -3941,7 +3997,9 @@ components:
       properties:
         card_id: { type: string }
         issuer_version: { type: integer }
-        issuer_cert_hex: { type: string, description: DER ECDSA over the CERT message (PERSONALIZE part C). }
+        issuer_cert_hex: { type: string, description: 'DER ECDSA over the CERT message (PERSONALIZE part C): at most 72 bytes under a P-256 issuer, 104 under a P-384 one.' }
+        cert_version: { type: integer, enum: [1, 2], description: 'The CERT message version byte: 1 under a P-256 issuer (SHA-256), 2 under a P-384 issuer (SHA-384).' }
+        issuer_alg: { type: string, enum: [p256, p384] }
         cert_message_hex: { type: string, description: The 114-byte CERT message. }
         cert_id: { type: string, description: SHA-256 hex of the CERT message. }
         issuer_public_key_hex: { type: string, description: PERSONALIZE part B. }
@@ -3955,6 +4013,7 @@ components:
       properties:
         configured: { type: boolean }
         version: { type: integer }
+        alg: { type: string, enum: [p256, p384], description: "The issuer key's curve: which PERSONALIZE part B length (65 or 97 bytes) and CERT version (1 or 2) apply." }
         public_key_hex: { type: string }
         fingerprint: { type: string }
         redemption_uuid: { type: string, format: uuid }
@@ -4478,6 +4537,9 @@ components:
         signature:
           type: string
           description: Hex-encoded ASN.1 DER ECDSA-SHA256 signature from the card (INS_SIGN_AUTH).
+        signature_p384:
+          type: string
+          description: 'The same challenge signed by an applet 0.5 card''s P-384 authentication key (SIGN_AUTH_384; hex DER, at most 208 characters). Such a card sends both signatures. A card whose authentication key is registered (`PUT /card/auth-key`) is verified under this field only; any other card under `signature` (docs/pqc-p384.md §4.4). The optional `pin_proof` has the same twin, `pin_proof_p384`.'
       required: [card_id, signature]
 
     GenerateManagedAccountRequest:

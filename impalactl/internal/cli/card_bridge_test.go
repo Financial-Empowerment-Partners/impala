@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,9 +24,11 @@ import (
 // checks what it receives the way the bridge does (handlers/card.rs,
 // admin_card_issuer.rs, card_issuer.rs, sep10/binding.rs): bearer tokens per
 // route, the owner rule of POST /card, lowercase hex shapes, write-once
-// certificates (409 without recertify), certificates really signed with a
-// P-256 issuer key over the CERT message, and the Stellar key's two
-// cross-signatures verified before they are stored.
+// certificates (409 without recertify), certificates really signed with the
+// issuer key over the CERT message of its curve (version 0x01 / SHA-256 for
+// P-256, version 0x02 / SHA-384 for P-384; offline/issuer.rs), and the two
+// cross-signatures of the Stellar key and of the P-384 authentication key
+// (cardkey.rs check_auth_key_fields) verified before they are stored.
 type issueBridge struct {
 	t             *testing.T
 	operator      string // the operator's bearer token (ManageKeys)
@@ -33,7 +36,14 @@ type issueBridge struct {
 	holderAccount string
 	network       string
 
-	configured  bool
+	configured bool
+	// alg is the issuer key's curve, "p256" or "p384". oldBridge is a bridge
+	// from before P-384 issuers: no alg, cert_version or issuer_alg in any
+	// answer, the generate request's alg ignored, no PUT /card/auth-key.
+	// algOverride replaces the alg GET /card-issuer reports.
+	alg         string
+	oldBridge   bool
+	algOverride string
 	issuer      *ecdsa.PrivateKey // nil: fixedCert answers every certification
 	issuerHex   string
 	programID   []byte
@@ -49,6 +59,9 @@ type issueBridge struct {
 	programOverride string
 	corruptCert     bool
 	putStatus       int
+	authPutStatus   int    // PUT /card/auth-key answers this status
+	authPutCode     string // with this error code
+	certVersion     int    // overrides the certify response's cert_version
 	generateStatus  int
 
 	mu       sync.Mutex
@@ -60,7 +73,9 @@ type issueBridge struct {
 
 type issuedCard struct {
 	account, ecPub, cert, stellar string
-	recertified                   bool
+	// auth is the registered P-384 authentication key (194 lowercase hex).
+	auth        string
+	recertified bool
 }
 
 const (
@@ -80,14 +95,25 @@ func newIssueBridge(t *testing.T) *issueBridge {
 		network:       "testnet",
 		configured:    true,
 		version:       1,
+		alg:           "p256",
 		cards:         map[string]*issuedCard{},
 	}
 	b.newKey()
 	return b
 }
 
+// p384Issuer makes the program's issuer key a P-384 one.
+func p384Issuer(b *issueBridge) {
+	b.alg = "p384"
+	b.newKey()
+}
+
 func (b *issueBridge) newKey() {
-	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	curve := elliptic.P256()
+	if b.alg == "p384" {
+		curve = elliptic.P384()
+	}
+	k, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
 		b.t.Fatal(err)
 	}
@@ -121,9 +147,10 @@ func (b *issueBridge) card(id string) *issuedCard {
 
 var lowerHex = regexp.MustCompile(`^[0-9a-f]+$`)
 
-func certMessage(program, account []byte, currency string, pub []byte) []byte {
+func certMessage(version byte, program, account []byte, currency string, pub []byte) []byte {
 	tags := map[string]string{"XLM": "XLM\x00", "USDC": "USDC", "USDT0": "UST0"}
-	m := append([]byte("IMPALA-CERT:\x01"), program...)
+	m := append([]byte("IMPALA-CERT:"), version)
+	m = append(m, program...)
 	m = append(m, account...)
 	m = append(m, tags[currency]...)
 	return append(m, pub...)
@@ -156,8 +183,8 @@ func (b *issueBridge) handler() http.Handler {
 			return
 		}
 		fmt.Fprintf(w, `{"configured":true,"version":%d,"public_key_hex":%q,"fingerprint":%q,`+
-			`"redemption_uuid":"9e1f0000-0000-4000-8000-00000000abcd","program_id_hex":%q}`,
-			b.version, b.issuerHex, b.fingerprint, hex.EncodeToString(b.programID))
+			`"redemption_uuid":"9e1f0000-0000-4000-8000-00000000abcd","program_id_hex":%q%s}`,
+			b.version, b.issuerHex, b.fingerprint, hex.EncodeToString(b.programID), b.algField("alg"))
 	})
 	mux.HandleFunc("POST /card", func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
@@ -249,11 +276,20 @@ func (b *issueBridge) handler() http.Handler {
 		}
 		account, _ := hex.DecodeString(strings.ReplaceAll(c.account, "-", ""))
 		pub, _ := hex.DecodeString(c.ecPub)
-		msg := certMessage(b.programID, account, cur, pub)
+		version := byte(0x01)
+		if b.alg == "p384" {
+			version = 0x02
+		}
+		msg := certMessage(version, b.programID, account, cur, pub)
 		cert := b.fixedCert
 		if b.issuer != nil {
-			h := sha256.Sum256(msg)
-			cert, _ = ecdsa.SignASN1(rand.Reader, b.issuer, h[:])
+			digest := sha256.Sum256(msg)
+			d := digest[:]
+			if b.alg == "p384" {
+				d384 := sha512.Sum384(msg)
+				d = d384[:]
+			}
+			cert, _ = ecdsa.SignASN1(rand.Reader, b.issuer, d)
 		}
 		if b.corruptCert {
 			cert = append([]byte(nil), cert...)
@@ -268,9 +304,17 @@ func (b *issueBridge) handler() http.Handler {
 			program = b.programOverride
 		}
 		h := sha256.Sum256(msg)
+		appended := ""
+		if !b.oldBridge {
+			cv := int(version)
+			if b.certVersion != 0 {
+				cv = b.certVersion
+			}
+			appended = fmt.Sprintf(`,"cert_version":%d%s`, cv, b.algField("issuer_alg"))
+		}
 		fmt.Fprintf(w, `{"card_id":%q,"issuer_version":%d,"issuer_cert_hex":%q,"cert_message_hex":%q,`+
-			`"cert_id":%q,"issuer_public_key_hex":%q,"program_id_hex":%q,"currency":%q,"card_minor_scale":%d,"replaced":%v}`,
-			id, b.version, c.cert, hex.EncodeToString(msg), hex.EncodeToString(h[:]), issuer, program, cur, int(scale), recertify)
+			`"cert_id":%q,"issuer_public_key_hex":%q,"program_id_hex":%q,"currency":%q,"card_minor_scale":%d,"replaced":%v%s}`,
+			id, b.version, c.cert, hex.EncodeToString(msg), hex.EncodeToString(h[:]), issuer, program, cur, int(scale), recertify, appended)
 	})
 	mux.HandleFunc("PUT /card/stellar-key", func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
@@ -307,6 +351,56 @@ func (b *issueBridge) handler() http.Handler {
 			fmt.Fprint(w, `{"success":true,"message":"Stellar key registered"}`)
 		}
 	})
+	mux.HandleFunc("PUT /card/auth-key", func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		body := record(r)
+		if b.oldBridge {
+			fail(w, 404, "not_found") // the route does not exist yet
+			return
+		}
+		if !auth(r, b.holder) {
+			fail(w, 401, "unauthorized")
+			return
+		}
+		if b.authPutStatus != 0 {
+			code := b.authPutCode
+			if code == "" {
+				code = "x"
+			}
+			fail(w, b.authPutStatus, code)
+			return
+		}
+		id, _ := body["card_id"].(string)
+		c := b.cards[id]
+		if c == nil || c.account != b.holderAccount {
+			fail(w, 404, "not_found")
+			return
+		}
+		pub, _ := body["auth_pubkey"].(string)
+		bsig, _ := body["auth_binding_sig"].(string)
+		psig, _ := body["auth_proof_sig"].(string)
+		if len(body) != 4 || len(pub) != 194 || !lowerHex.MatchString(pub) || !lowerHex.MatchString(bsig) || !lowerHex.MatchString(psig) ||
+			!b.authBindingVerifies(c, id, pub, bsig, psig) {
+			fail(w, 400, "invalid_auth_key_binding")
+			return
+		}
+		for other, oc := range b.cards {
+			if other != id && oc.auth == pub {
+				fail(w, 409, "auth_key_in_use")
+				return
+			}
+		}
+		switch {
+		case c.auth == pub:
+			fmt.Fprint(w, `{"success":true,"message":"Authentication key already registered"}`)
+		case c.auth != "":
+			fail(w, 409, "auth_key_already_set")
+		default:
+			c.auth = pub
+			fmt.Fprint(w, `{"success":true,"message":"Authentication key registered"}`)
+		}
+	})
 	mux.HandleFunc("POST /admin/card-issuer/generate", func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -338,10 +432,20 @@ func (b *issueBridge) handler() http.Handler {
 			b.version++
 		}
 		b.configured = true
+		// `alg` is optional: p256 by default (models.rs GenerateIssuerKeyRequest).
+		// A bridge from before P-384 issuers does not know the field.
+		b.alg = "p256"
+		if alg, ok := body["alg"]; ok && !b.oldBridge {
+			if alg != "p256" && alg != "p384" {
+				fail(w, 400, "bad_request")
+				return
+			}
+			b.alg = alg
+		}
 		b.newKey()
-		fmt.Fprintf(w, `{"version":%d,"public_key_hex":%q,"fingerprint":%q,"redemption_uuid":"9e1f0000-0000-4000-8000-00000000abcd",`+
+		fmt.Fprintf(w, `{"version":%d%s,"public_key_hex":%q,"fingerprint":%q,"redemption_uuid":"9e1f0000-0000-4000-8000-00000000abcd",`+
 			`"program_id_hex":%q,"replaced":%v,"note":"The key was generated inside the bridge."}`,
-			b.version, b.issuerHex, b.fingerprint, hex.EncodeToString(b.programID), replaced)
+			b.version, b.algField("alg"), b.issuerHex, b.fingerprint, hex.EncodeToString(b.programID), replaced)
 	})
 	return mux
 }
@@ -366,4 +470,48 @@ func (b *issueBridge) bindingVerifies(c *issuedCard, id, addr, bsigHex, psigHex 
 	h := sha256.Sum256(binding)
 	proof := append(append(append([]byte("IMPALA-SKEY:\x02"), account...), cardID...), ecPub...)
 	return ecdsa.VerifyASN1(ec, h[:], bsig) && ed25519.Verify(ed25519.PublicKey(stellar), proof, psig)
+}
+
+// algField is the appended `,"<name>":"<alg>"` member, or nothing from a
+// bridge older than P-384 issuers.
+func (b *issueBridge) algField(name string) string {
+	if b.oldBridge {
+		return ""
+	}
+	alg := b.alg
+	if b.algOverride != "" {
+		alg = b.algOverride
+	}
+	return fmt.Sprintf(`,%q:%q`, name, alg)
+}
+
+// authBindingVerifies is cardkey.rs check_auth_key_fields: both AKEY
+// cross-signatures over the messages rebuilt from the caller's account, the
+// card id and the EC key on the stored card row (never from the request):
+// the binding under the row's P-256 key with SHA-256, the proof under the
+// offered P-384 key with SHA-384, each a DER signature within its curve's
+// bounds.
+func (b *issueBridge) authBindingVerifies(c *issuedCard, id, pubHex, bsigHex, psigHex string) bool {
+	account, _ := hex.DecodeString(strings.ReplaceAll(c.account, "-", ""))
+	cardID, _ := hex.DecodeString(id)
+	ecPub, _ := hex.DecodeString(c.ecPub)
+	authPub, _ := hex.DecodeString(pubHex)
+	bsig, _ := hex.DecodeString(bsigHex)
+	psig, _ := hex.DecodeString(psigHex)
+	if len(bsig) < 8 || len(bsig) > 72 || len(psig) < 8 || len(psig) > 104 {
+		return false
+	}
+	ec, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), ecPub)
+	if err != nil {
+		return false
+	}
+	auth, err := ecdsa.ParseUncompressedPublicKey(elliptic.P384(), authPub)
+	if err != nil {
+		return false
+	}
+	binding := append(append(append([]byte("IMPALA-AKEY:\x01"), account...), cardID...), authPub...)
+	bh := sha256.Sum256(binding)
+	proof := append(append(append([]byte("IMPALA-AKEY:\x02"), account...), cardID...), ecPub...)
+	ph := sha512.Sum384(proof)
+	return ecdsa.VerifyASN1(ec, bh[:], bsig) && ecdsa.VerifyASN1(auth, ph[:], psig)
 }

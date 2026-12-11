@@ -696,6 +696,8 @@ mod tests {
             max_age_secs: crate::constants::MFA_MAX_AGE_SECS_DEFAULT,
             card_pin_trust_certified: true,
             device_biometric_claimed: false,
+            device_enroll_algs: crate::sigsuite::ALL_SUITES.to_vec(),
+            device_accept_algs: crate::sigsuite::ALL_SUITES.to_vec(),
         }));
         parts
     }

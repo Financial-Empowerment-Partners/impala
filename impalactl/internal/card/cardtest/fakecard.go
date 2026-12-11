@@ -1,10 +1,12 @@
 // Package cardtest is an in-process fake Impala card for tests: a TCP server
 // speaking the simulator framing (2-byte big-endian length + APDU, and the
 // same for data ‖ SW) and the applet commands impalactl uses, with real
-// crypto (P-256 ECDSA for SIGN_AUTH and certificates, Ed25519 for
+// crypto (P-256 ECDSA for SIGN_AUTH and certificates, P-384 ECDSA for
+// SIGN_AUTH_384 and the certificates of a P-384 issuer, Ed25519 for
 // SIGN_SEP10, AES for the SCP03 card side) and the card's own acceptance
 // rules and status words, written from the applet (impala-card applet
-// ImpalaApplet.java, SCP03.java, docs/sep10-card-keys.md §3.3), never from
+// ImpalaApplet.java, SCP03.java, docs/sep10-card-keys.md §3.3,
+// docs/pqc-p384.md §4 and §5), never from
 // impalactl's host code: it shares no code with internal/card. It is not the
 // applet; the real one runs on jcardsim (demo/scripts/simulator.sh), and the
 // recorded sessions in internal/card/testdata pin the host against it. Test
@@ -20,6 +22,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
@@ -58,11 +61,24 @@ type Card struct {
 	CardID       [16]byte
 	ProgramID    [16]byte
 	Currency     [4]byte
-	IssuerPub    []byte // 65 bytes once bound to a program (install or PERSONALIZE)
-	Cert         []byte // the certificate DER once personalized
-	Counter      uint32 // the receive-counter floor PERSONALIZE set
-	EC           *ecdsa.PrivateKey
-	Stellar      ed25519.PrivateKey // nil: no Stellar key
+	// IssuerPub is the program key once bound (install or PERSONALIZE): 65
+	// bytes for a P-256 issuer, 97 for a P-384 one.
+	IssuerPub []byte
+	Cert      []byte // the certificate DER once personalized
+	Counter   uint32 // the receive-counter floor PERSONALIZE set
+	EC        *ecdsa.PrivateKey
+	Stellar   ed25519.PrivateKey // nil: no Stellar key
+	// Auth is the P-384 authentication key (applet 0.5; generated at
+	// INITIALIZE on a platform with P-384). nil: the card has none.
+	Auth *ecdsa.PrivateKey
+	// NoP384 is a platform without the P-384 primitives: INITIALIZE creates
+	// no authentication key and a P-384 issuer key is refused (0x623D). The
+	// card is an applet 0.4 card in every other respect.
+	NoP384 bool
+	// AuthBindingSig and AuthProofSig are the two AKEY cross-signatures
+	// PERSONALIZE part C stored (DER). A card built personalized (New) makes
+	// them when first read.
+	AuthBindingSig, AuthProofSig []byte
 	// NoStellarEngine: INITIALIZE creates no Stellar key (a build or a
 	// platform without an Ed25519 engine: a legacy card).
 	NoStellarEngine bool
@@ -97,8 +113,20 @@ func newKey(t *testing.T) *ecdsa.PrivateKey {
 	return ec
 }
 
-// New returns a personalized applet 0.4 card with fresh keys, a Stellar key,
-// custom SCP03 keys and the provisioned PIN 1234.
+func newKey384(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// New returns a personalized applet 0.5 card with fresh keys, a Stellar key,
+// a P-384 authentication key, custom SCP03 keys and the provisioned PIN 1234.
+// Set Minor to 4 for an applet 0.4 card (it then answers 0x6D00 to the 0.5
+// commands and the legacy 159 bytes to GET_PERSONALIZATION, whatever P1), or
+// call WithoutP384 for an applet 0.5 card on a platform without P-384.
 func New(t *testing.T) *Card {
 	t.Helper()
 	_, st, err := ed25519.GenerateKey(rand.Reader)
@@ -107,10 +135,11 @@ func New(t *testing.T) *Card {
 	}
 	c := &Card{
 		AID:   []byte{1, 2, 3, 4, 5, 6, 7, 8, 1, 2},
-		Major: 0, Minor: 4,
+		Major: 0, Minor: 5,
 		Flags:         FlagInitialized | FlagProgramBound | FlagPersonalized,
 		EC:            newKey(t),
 		Stellar:       st,
+		Auth:          newKey384(t),
 		PIN:           "1234",
 		MasterPIN:     DefaultMasterPIN,
 		tries:         5,
@@ -125,7 +154,7 @@ func New(t *testing.T) *Card {
 	return c
 }
 
-// NewBlank returns a factory-installed applet 0.4 card: blank (INITIALIZE
+// NewBlank returns a factory-installed applet 0.5 card: blank (INITIALIZE
 // generates its card id and keys), on the GP default SCP03 keys, under
 // ENFORCE, not bound to a program, no PIN provisioned. Clear FlagEnforce for
 // a card installed without it; see InstallKeys and BindProgram for the other
@@ -134,7 +163,7 @@ func NewBlank(t *testing.T) *Card {
 	t.Helper()
 	c := &Card{
 		AID:   []byte{1, 2, 3, 4, 5, 6, 7, 8, 1, 2},
-		Major: 0, Minor: 4,
+		Major: 0, Minor: 5,
 		Flags:         FlagDefaultKeys | FlagEnforce,
 		MasterPIN:     DefaultMasterPIN,
 		tries:         5,
@@ -156,8 +185,17 @@ func (c *Card) InstallKeys(keys [48]byte) {
 	c.Flags &^= FlagDefaultKeys
 }
 
+// WithoutP384 makes the card one on a platform without P-384: no
+// authentication key now or at INITIALIZE, and no P-384 issuer.
+func (c *Card) WithoutP384() *Card {
+	c.Auth, c.NoP384 = nil, true
+	c.AuthBindingSig, c.AuthProofSig = nil, nil
+	return c
+}
+
 // BindProgram binds the card to a program at install (the PROGRAM install
-// flag, which needs custom keys).
+// flag, which needs custom keys). The key's length says its curve: 65 bytes
+// for a P-256 issuer, 97 for a P-384 one.
 func (c *Card) BindProgram(programID [16]byte, issuerPub []byte) {
 	c.ProgramID = programID
 	c.IssuerPub = append([]byte(nil), issuerPub...)
@@ -179,6 +217,33 @@ func (c *Card) ECPub() []byte {
 	}
 	k, _ := c.EC.PublicKey.ECDH()
 	return k.Bytes()
+}
+
+// AuthPub is the card's 97-byte uncompressed P-384 authentication key (nil
+// without one).
+func (c *Card) AuthPub() []byte {
+	if c.Auth == nil {
+		return nil
+	}
+	k, _ := c.Auth.PublicKey.ECDH()
+	return k.Bytes()
+}
+
+// hasAuthKey: the card runs applet 0.5 and holds an authentication key.
+func (c *Card) hasAuthKey() bool { return (c.Major > 0 || c.Minor >= 5) && c.Auth != nil }
+
+// p384Issuer: the card is bound to a P-384 issuer key.
+func (c *Card) p384Issuer() bool { return len(c.IssuerPub) == 97 }
+
+// signAuthBinding is the applet's signAuthBinding: the two AKEY
+// cross-signatures over an account, this card's id and its two keys.
+func (c *Card) signAuthBinding(account []byte) {
+	proof := append(append(append([]byte("IMPALA-AKEY:\x02"), account...), c.CardID[:]...), c.ECPub()...)
+	ph := sha512.Sum384(proof)
+	c.AuthProofSig, _ = ecdsa.SignASN1(rand.Reader, c.Auth, ph[:])
+	binding := append(append(append([]byte("IMPALA-AKEY:\x01"), account...), c.CardID[:]...), c.AuthPub()...)
+	bh := sha256.Sum256(binding)
+	c.AuthBindingSig, _ = ecdsa.SignASN1(rand.Reader, c.EC, bh[:])
 }
 
 // StellarPub is the card's Ed25519 public key (nil without one).
@@ -324,6 +389,7 @@ var names = map[byte]string{
 	0xA4: "SELECT", 0x64: "GET_VERSION", 0x34: "GET_PERSONALIZATION", 0x1E: "GET_USER_DATA",
 	0x24: "GET_EC_PUB_KEY", 0x39: "GET_USER_VERIFICATION", 0x37: "GET_STELLAR_KEY",
 	0x18: "VERIFY_PIN", 0x25: "SIGN_AUTH", 0x38: "SIGN_SEP10",
+	0x3C: "GET_AUTH_KEY", 0x3D: "SIGN_AUTH_384",
 	0x2C: "INITIALIZE", 0x19: "UPDATE_USER_PIN", 0x3A: "SET_SIGN_IN_POLICY", 0x3B: "CHANGE_USER_PIN",
 	0x50: "INITIALIZE_UPDATE", 0x82: "EXTERNAL_AUTHENTICATE",
 	0x70: "PROVISION_PIN", 0x71: "APPLET_UPDATE", 0x72: "PERSONALIZE",
@@ -419,7 +485,7 @@ func (c *Card) process(s *session, apdu []byte) []byte {
 				return sw(c.appletUpdate(data))
 			}
 			return sw(c.personalize(s, p1, p2, data))
-		case 0x34, 0x37, 0x38:
+		case 0x34, 0x37, 0x38, 0x3C:
 			return sw(0x6E00) // their payloads do not fit the wrap
 		}
 	}
@@ -432,6 +498,7 @@ func (c *Card) process(s *session, apdu []byte) []byte {
 
 // standard is the CLA 0x00 (or unwrapped CLA 0x84) dispatch.
 func (c *Card) standard(s *session, ins, p1, p2 byte, data, staged []byte) []byte {
+	v05 := c.Major > 0 || c.Minor >= 5
 	v04 := c.Major > 0 || c.Minor >= 4
 	v03 := c.Major > 0 || c.Minor >= 3
 	terminated := c.has(FlagTerminated)
@@ -443,7 +510,11 @@ func (c *Card) standard(s *session, ins, p1, p2 byte, data, staged []byte) []byt
 		copy(d[6:], []byte{0xde, 0xad, 0xbe, 0xef})
 		return sw(0x9000, d)
 	case 0x34:
-		d := make([]byte, 159)
+		// P1 0x02 is the wide layout (applet 0.5); every other P1, and every
+		// P1 on an older applet, the legacy 159 bytes, in which a P-384
+		// issuer's key and certificate do not fit and read as zero.
+		wide := v05 && p1 == 0x02
+		d := make([]byte, 224)
 		d[0] = c.state()
 		d[1] = c.Flags
 		if c.PIN != "" {
@@ -454,9 +525,22 @@ func (c *Card) standard(s *session, ins, p1, p2 byte, data, staged []byte) []byt
 		}
 		copy(d[2:18], c.ProgramID[:])
 		copy(d[18:22], c.Currency[:])
-		copy(d[22:87], c.IssuerPub)
-		copy(d[87:159], c.Cert)
-		return sw(0x9000, d)
+		if wide {
+			switch len(c.IssuerPub) {
+			case 65:
+				d[22] = 0x01
+			case 97:
+				d[22] = 0x02
+			}
+			copy(d[23:120], c.IssuerPub)
+			copy(d[120:224], c.Cert)
+			return sw(0x9000, d)
+		}
+		if !c.p384Issuer() {
+			copy(d[22:87], c.IssuerPub)
+			copy(d[87:159], c.Cert)
+		}
+		return sw(0x9000, d[:159])
 	case 0x1E:
 		return sw(0x9000, c.Account[:], c.CardID[:], []byte("Test Holder"))
 	case 0x24:
@@ -480,6 +564,9 @@ func (c *Card) standard(s *session, ins, p1, p2 byte, data, staged []byte) []byt
 		if !c.NoStellarEngine && (c.Major > 0 || c.Minor >= 3) {
 			_, c.Stellar, _ = ed25519.GenerateKey(rand.Reader)
 		}
+		if v05 && !c.NoP384 {
+			c.Auth, _ = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		}
 		c.Flags |= FlagInitialized
 		return sw(0x9000)
 	case 0x39:
@@ -495,6 +582,9 @@ func (c *Card) standard(s *session, ins, p1, p2 byte, data, staged []byte) []byt
 		}
 		if c.PIN != "" {
 			policy |= 0x04
+		}
+		if c.hasAuthKey() {
+			policy |= 0x08
 		}
 		session := byte(0)
 		if c.PIN != "" && s.pinVerified {
@@ -611,6 +701,75 @@ func (c *Card) standard(s *session, ins, p1, p2 byte, data, staged []byte) []byt
 		h := sha256.Sum256(msg)
 		sig, _ := ecdsa.SignASN1(rand.Reader, c.EC, h[:])
 		return sw(0x9000, sig)
+	case 0x3D:
+		// SIGN_AUTH with the P-384 key: the same guards and messages, and P1
+		// is checked (an unknown form is never signed as the plain one).
+		if !v05 {
+			return sw(0x6D00)
+		}
+		if terminated {
+			return sw(0x6687)
+		}
+		if c.has(FlagEnforce) && c.PIN == "" {
+			return sw(0x6985)
+		}
+		if !c.has(FlagPersonalized) {
+			return sw(0x6234)
+		}
+		if c.Auth == nil {
+			return sw(0x623D)
+		}
+		tag := "IMPALA-AUTH:"
+		switch p1 {
+		case 0x01:
+			if v := c.userPinVerified(s); v != 0x9000 {
+				return sw(v)
+			}
+			tag = "IMPALA-APIN:"
+		case 0x00:
+			if c.RequirePIN {
+				if v := c.userPinVerified(s); v != 0x9000 {
+					return sw(v)
+				}
+			}
+		default:
+			return sw(0x6A86)
+		}
+		if len(data) < 8 || len(data) > 64 {
+			return sw(0x6700)
+		}
+		msg := append(append([]byte(tag), c.Account[:]...), data...)
+		h := sha512.Sum384(msg)
+		sig, _ := ecdsa.SignASN1(rand.Reader, c.Auth, h[:])
+		return sw(0x9000, sig)
+	case 0x3C:
+		if !v05 {
+			return sw(0x6D00)
+		}
+		if c.Auth == nil {
+			return sw(0x623D)
+		}
+		// The two slots mean something only once PERSONALIZE committed.
+		if c.has(FlagPersonalized) && c.AuthBindingSig == nil && c.AuthProofSig == nil {
+			c.signAuthBinding(c.Account[:]) // a card built personalized
+		}
+		switch p1 {
+		case 0x00:
+			d := make([]byte, 170)
+			d[0] = 0x01
+			copy(d[1:98], c.AuthPub())
+			if c.has(FlagPersonalized) {
+				copy(d[98:170], c.AuthBindingSig)
+			}
+			return sw(0x9000, d)
+		case 0x01:
+			d := make([]byte, 104)
+			if c.has(FlagPersonalized) {
+				copy(d, c.AuthProofSig)
+			}
+			return sw(0x9000, d)
+		}
+		return sw(0x6A86)
 	case 0x38:
 		c.parts = append(c.parts, len(data))
 		if c.Stellar == nil {
@@ -856,13 +1015,21 @@ func (c *Card) personalizePart(s *session, p1 byte, data []byte) uint16 {
 		if !s.stagedA {
 			return 0x6237
 		}
-		if len(data) != 65 {
+		v05 := c.Major > 0 || c.Minor >= 5
+		if len(data) != 65 && !(v05 && len(data) == 97) {
 			return 0x6700
+		}
+		curve := elliptic.P256()
+		if len(data) == 97 {
+			if c.NoP384 {
+				return 0x623D // this card cannot verify under a P-384 issuer
+			}
+			curve = elliptic.P384()
 		}
 		if data[0] != 0x04 {
 			return 0x6A80
 		}
-		if _, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), data); err != nil {
+		if _, err := ecdsa.ParseUncompressedPublicKey(curve, data); err != nil {
 			return 0x6683
 		}
 		s.stagedIssue = append([]byte(nil), data...)
@@ -872,25 +1039,50 @@ func (c *Card) personalizePart(s *session, p1 byte, data []byte) uint16 {
 		if !s.stagedA || (!bound && !s.stagedB) {
 			return 0x6237
 		}
-		if len(data) < 8 || len(data) > 72 {
+		// The issuer's curve decides the certificate: its size, the version
+		// byte of the message and the hash.
+		issuer := c.IssuerPub
+		if !bound {
+			issuer = s.stagedIssue
+		}
+		p384 := len(issuer) == 97
+		maxCert := 72
+		if p384 {
+			maxCert = 104
+		}
+		if len(data) < 8 || len(data) > maxCert {
 			return 0x6700
 		}
 		if data[0] != 0x30 || int(data[1])+2 != len(data) {
 			return 0x6A80
 		}
 		id := s.identity
-		msg := append([]byte("IMPALA-CERT:\x01"), id[20:36]...)
+		version := byte(0x01)
+		if p384 {
+			version = 0x02
+		}
+		msg := append([]byte("IMPALA-CERT:"), version)
+		msg = append(msg, id[20:36]...)
 		msg = append(msg, id[0:16]...)
 		msg = append(msg, id[16:20]...)
 		msg = append(msg, c.ECPub()...)
-		issuer := c.IssuerPub
-		if !bound {
-			issuer = s.stagedIssue
+		var certified bool
+		if p384 {
+			key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P384(), issuer)
+			h := sha512.Sum384(msg)
+			certified = err == nil && ecdsa.VerifyASN1(key, h[:], data)
+		} else {
+			key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), issuer)
+			h := sha256.Sum256(msg)
+			certified = err == nil && ecdsa.VerifyASN1(key, h[:], data)
 		}
-		key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), issuer)
-		h := sha256.Sum256(msg)
-		if err != nil || !ecdsa.VerifyASN1(key, h[:], data) {
+		if !certified {
 			return 0x6677
+		}
+		// The authentication key's cross-signatures over the identity about
+		// to be committed, made before the commit.
+		if c.hasAuthKey() {
+			c.signAuthBinding(id[0:16])
 		}
 		copy(c.Account[:], id[0:16])
 		copy(c.Currency[:], id[16:20])

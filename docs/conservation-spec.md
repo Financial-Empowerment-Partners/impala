@@ -494,4 +494,7 @@ only; no money moves), `mfa.device_key_registered`, `mfa.device_key_revoked`
 (a phone device key was added or revoked as an MFA factor, migration 041: the
 device-key handle only — never the key bytes; no money moves),
 `mfa.policy_changed` (the per-account MFA mandate was turned on or off,
-migration 041: the boolean state only; no money moves).
+migration 041: the boolean state only; no money moves),
+`card.auth_key_registered` (a card gained its P-384 authentication key
+through `PUT /card/auth-key`, migration 042: the card id only; no money
+moves).

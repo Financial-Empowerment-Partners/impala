@@ -124,6 +124,8 @@ object LabReport {
 
         header(R.string.lab_group_certificate)
         item(R.string.lab_row_issuer_key, inspection.issuerKeyFingerprint ?: res.getString(R.string.lab_none), copyable = inspection.issuerKeyFingerprint != null)
+        // P-256: version-1 certificates. P-384: version-2 certificates (applet 0.5).
+        inspection.issuerAlg?.let { item(R.string.lab_row_issuer_alg, issuerAlgText(res, it), identifier = true) }
         item(R.string.lab_row_cert_length, inspection.certificateLength?.let { res.getString(R.string.lab_bytes, it) } ?: res.getString(R.string.lab_none))
         item(R.string.lab_row_cert_id, inspection.certIdHex ?: res.getString(R.string.lab_none), copyable = inspection.certIdHex != null)
         item(
@@ -149,6 +151,24 @@ object LabReport {
                 inspection.stellarProofVerified?.let { res.getString(if (it) R.string.lab_stellar_verified else R.string.lab_stellar_not_verified) }
                     ?: res.getString(R.string.lab_stellar_unbound),
                 tone = inspection.stellarProofVerified?.let { tone(it) }
+            )
+        }
+
+        // Only for a card that has a P-384 authentication key (applet 0.5 on hardware with P-384).
+        inspection.authKeyFingerprint?.let { fingerprint ->
+            header(R.string.lab_group_auth_key)
+            item(R.string.lab_row_auth_key, fingerprint, copyable = true)
+            item(
+                R.string.lab_row_stellar_binding,
+                inspection.authBindingVerified?.let { res.getString(if (it) R.string.lab_stellar_verified else R.string.lab_stellar_not_verified) }
+                    ?: res.getString(R.string.lab_stellar_unbound),
+                tone = inspection.authBindingVerified?.let { tone(it) }
+            )
+            item(
+                R.string.lab_row_stellar_proof,
+                inspection.authProofVerified?.let { res.getString(if (it) R.string.lab_stellar_verified else R.string.lab_stellar_not_verified) }
+                    ?: res.getString(R.string.lab_stellar_unbound),
+                tone = inspection.authProofVerified?.let { tone(it) }
             )
         }
 
@@ -317,6 +337,8 @@ object LabReport {
         issuerKeyFingerprint(probe.issuerPublicKeyHex)?.let {
             rows += LabRow.Item(res.getString(R.string.lab_row_bridge_issuer_fp), it, copyable = true)
         }
+        // The curve of the bridge's issuer key: from the key itself, else what the bridge calls it (`alg`).
+        bridgeIssuerAlg(probe)?.let { rows += LabRow.Item(res.getString(R.string.lab_row_bridge_issuer_alg), issuerAlgText(res, it)) }
         probe.issuerFingerprint?.let { rows += LabRow.Item(res.getString(R.string.lab_row_bridge_operator_fp), it, copyable = true) }
         rows += sep10Rows(res, probe, ::call)
         return rows
@@ -373,20 +395,43 @@ object LabReport {
         else -> engine
     }
 
+    /** The issuer curve for display: `P-256 (certificate version 1)`, `P-384 (certificate version 2)`, or the name as given. */
+    fun issuerAlgText(res: Resources, alg: String): String = when (alg) {
+        "p256" -> res.getString(R.string.lab_issuer_alg_p256)
+        "p384" -> res.getString(R.string.lab_issuer_alg_p384)
+        else -> alg
+    }
+
     /**
-     * The fingerprint of an uncompressed P-256 public key given as hex, in the
-     * same `ab:cd:…` form as the Inspector's key fingerprints, or null when
-     * [publicKeyHex] is not a 65-byte uncompressed point.
+     * The curve of the bridge's issuer key: told from the key's length when
+     * the bridge sent a usable key (the key is what a certificate is checked
+     * under), else the bridge's own `alg`. Null when neither is known.
+     */
+    fun bridgeIssuerAlg(probe: BridgeProbe.Result): String? =
+        issuerKeyAlg(probe.issuerPublicKeyHex) ?: probe.issuerAlg
+
+    /** `p256` for a 130-hex uncompressed point, `p384` for a 194-hex one, else null. */
+    fun issuerKeyAlg(publicKeyHex: String?): String? {
+        if (issuerKeyFingerprint(publicKeyHex) == null) return null
+        return CardCertificates.issuerAlg(publicKeyHex!!.trim().length / 2)
+    }
+
+    /**
+     * The fingerprint of an issuer public key given as hex, in the same
+     * `ab:cd:…` form as the Inspector's key fingerprints: an uncompressed
+     * point on P-256 (65 bytes, 130 hex characters) or on P-384 (97 bytes,
+     * 194 hex characters). Null when [publicKeyHex] is neither.
      */
     fun issuerKeyFingerprint(publicKeyHex: String?): String? {
         val hex = publicKeyHex?.trim() ?: return null
-        if (hex.length != UNCOMPRESSED_POINT_HEX || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+        if (hex.length !in UNCOMPRESSED_POINT_HEX || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
         val bytes = ByteArray(hex.length / 2) { i -> hex.substring(2 * i, 2 * i + 2).toInt(16).toByte() }
         if (bytes[0] != UNCOMPRESSED_POINT_TAG) return null
         return CardCertificates.fingerprint(bytes)
     }
 
-    private const val UNCOMPRESSED_POINT_HEX = 130
+    /** Hex lengths of an uncompressed point: P-256 (65 bytes) and P-384 (97 bytes). */
+    private val UNCOMPRESSED_POINT_HEX = setOf(2 * CardCertificates.P256_POINT_LENGTH, 2 * CardCertificates.P384_POINT_LENGTH)
     private const val UNCOMPRESSED_POINT_TAG: Byte = 0x04
 
     /** `GET_PERSONALIZATION  Lc 0 → 9000 OK  159 B  11 ms`: the header-only trace line. */
@@ -428,6 +473,7 @@ object LabReport {
             appendLine("card-issuer configured: ${probe.issuerConfigured ?: "?"}")
             probe.programIdHex?.let { appendLine("program_id: $it") }
             issuerKeyFingerprint(probe.issuerPublicKeyHex)?.let { appendLine("issuer key fingerprint: $it") }
+            appendLine("issuer key curve: ${bridgeIssuerAlg(probe) ?: "?"}  (bridge alg: ${probe.issuerAlg ?: "not sent"})")
             probe.issuerFingerprint?.let { appendLine("operator fingerprint: $it") }
         }
         appendLine()
@@ -448,12 +494,16 @@ object LabReport {
             appendLine("card key fingerprint: ${inspection.cardKeyFingerprint ?: "?"}")
             appendLine("state: ${inspection.stateName ?: "?"}  flags: ${inspection.flagNames.joinToString("|")}")
             appendLine("program_id: ${inspection.programIdHex ?: "?"}  currency: ${inspection.currency ?: "?"}")
-            appendLine("issuer key fingerprint: ${inspection.issuerKeyFingerprint ?: "none"}")
+            appendLine("issuer key fingerprint: ${inspection.issuerKeyFingerprint ?: "none"}  curve: ${inspection.issuerAlg ?: "n/a"}")
             appendLine("certificate: ${inspection.certificateLength?.let { "$it B" } ?: "none"}  cert_id: ${inspection.certIdHex ?: "none"}")
             appendLine("verified by card issuer: ${inspection.certVerifiedByCardIssuer ?: "n/a"}")
             appendLine(
                 "stellar key: ${inspection.stellarAddress ?: "none"}  engine: ${inspection.stellarEngine ?: "n/a"}  " +
                     "binding: ${inspection.stellarBindingVerified ?: "n/a"}  proof: ${inspection.stellarProofVerified ?: "n/a"}"
+            )
+            appendLine(
+                "auth key (P-384) fingerprint: ${inspection.authKeyFingerprint ?: "none"}  " +
+                    "binding: ${inspection.authBindingVerified ?: "n/a"}  proof: ${inspection.authProofVerified ?: "n/a"}"
             )
             appendLine("receive counter: ${inspection.receiveCounter ?: "?"}  digest: ${inspection.receiveDigestHex ?: "?"}")
             appendLine("holder name, balance, last transfer: not exported")

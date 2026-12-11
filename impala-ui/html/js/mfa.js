@@ -125,10 +125,13 @@
         // from the array.
         if (acct.deviceKeys.length) {
             html += '<h6 style="margin-top:1rem;">Device keys</h6><table><thead><tr>' +
-                '<th>Label</th><th>Platform</th><th>Verification</th><th></th></tr></thead><tbody>';
+                '<th>Label</th><th>Platform</th><th>Key</th><th>Verification</th><th></th></tr></thead><tbody>';
             acct.deviceKeys.forEach(function (k, idx) {
                 html += '<tr><td>' + escapeHtml(k.label || '(unnamed)') + '</td>' +
                     '<td>' + escapeHtml(k.platform || '—') + '</td>' +
+                    '<td>' + escapeHtml(k.suite.label) +
+                    (k.suite.postQuantum ? ' <span class="label secondary">post-quantum</span>' : '') +
+                    '</td>' +
                     '<td>' + escapeHtml(k.userVerification) + '</td>' +
                     '<td><button class="button alert tiny acct-mfa-revoke" data-idx="' + idx +
                     '">Revoke</button></td></tr>';

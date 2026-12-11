@@ -8,7 +8,10 @@ use std::sync::Arc;
 use crate::auth::AuthenticatedUser;
 use crate::constants::{RATE_LIMIT_MAX_REQUESTS, RATE_LIMIT_WINDOW_SECS};
 use crate::error::AppError;
-use crate::models::{CardResponse, CreateCardRequest, DeleteCardRequest, SetCardStellarKeyRequest};
+use crate::models::{
+    CardResponse, CreateCardRequest, DeleteCardRequest, SetCardAuthKeyRequest,
+    SetCardStellarKeyRequest,
+};
 
 /// Four columns, four binds; `rsa_pubkey` is the normalized `Option`
 /// (pinned by `insert_binds_pinned`, executed by the DB lane). Every card
@@ -308,6 +311,166 @@ fn stellar_key_already_set(same: bool) -> Result<Json<CardResponse>, AppError> {
     }
 }
 
+/// The partial unique index a second active card with the same
+/// authentication key hits (042).
+const AUTH_PUBKEY_INDEX: &str = "uq_card_active_auth_pubkey";
+
+/// The caller's own active card, for `PUT /card/auth-key`: two binds. The EC
+/// key the cross-signatures are checked against comes from this row, never
+/// from the request.
+pub(crate) const CARD_AUTH_KEY_LOOKUP_SQL: &str = "SELECT ec_pubkey, auth_pubkey::TEXT FROM card \
+     WHERE card_id = $1 AND account_id = $2 AND is_delete = FALSE";
+
+/// Attach a verified authentication key to the caller's own active card that
+/// has none: three columns, five binds, one guarded statement. A card that
+/// already has a key is never overwritten (`auth_pubkey IS NULL`).
+pub(crate) const CARD_SET_AUTH_KEY_SQL: &str = "UPDATE card SET auth_pubkey = $1, \
+     auth_binding_sig = $2, auth_proof_sig = $3, updated_at = CURRENT_TIMESTAMP \
+     WHERE card_id = $4 AND account_id = $5 AND is_delete = FALSE AND auth_pubkey IS NULL";
+
+/// A unique violation on the active-authentication-key index (and only it).
+fn is_auth_pubkey_conflict(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::Database(db) => {
+            db.code().as_deref() == Some("23505") && db.constraint() == Some(AUTH_PUBKEY_INDEX)
+        }
+        _ => false,
+    }
+}
+
+/// Attach a P-384 authentication key to a registered card
+/// (`PUT /card/auth-key`, `docs/pqc-p384.md` §4.4).
+///
+/// The card makes its two cross-signatures at personalization, after it is
+/// registered, so the key always arrives here. Both signatures must verify
+/// over messages rebuilt from the caller's account, the card id and the EC
+/// key STORED on the row (nothing but the key and the signatures is taken
+/// from the request). From the moment the key is written, the card signs in,
+/// steps up and proves its PIN with it and with nothing else.
+///
+/// - the card must be the caller's own active card: otherwise 404;
+/// - a card that already has this key: success, nothing changes;
+/// - a card that already has another key: 409 `auth_key_already_set` (the
+///   key is generated on the card and never changes);
+/// - a key active on another card: 409 `auth_key_in_use`;
+/// - signatures that do not verify: 400 `invalid_auth_key_binding`.
+pub async fn set_card_auth_key(
+    user: AuthenticatedUser,
+    Extension(pool): Extension<PgPool>,
+    Extension(redis_pool): Extension<Arc<deadpool_redis::Pool>>,
+    Json(payload): Json<SetCardAuthKeyRequest>,
+) -> Result<Json<CardResponse>, AppError> {
+    crate::redis_helpers::check_rate_limit(
+        &redis_pool,
+        "card",
+        &user.account_id,
+        RATE_LIMIT_MAX_REQUESTS,
+        RATE_LIMIT_WINDOW_SECS,
+    )
+    .await?;
+    crate::validate::validate_card_id(&payload.card_id)?;
+
+    let row: Option<(String, Option<String>)> = sqlx::query_as(CARD_AUTH_KEY_LOOKUP_SQL)
+        .bind(&payload.card_id)
+        .bind(&user.account_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| {
+            error!("set_card_auth_key: lookup error: {}", e);
+            AppError::InternalError("Database error".to_string())
+        })?;
+    let Some((ec_pubkey, existing)) = row else {
+        return Err(AppError::NotFound("Card not found".to_string()));
+    };
+
+    let binding = crate::cardkey::check_auth_key_fields(
+        &user.account_id,
+        &payload.card_id,
+        ec_pubkey.trim(),
+        &payload.auth_pubkey,
+        &payload.auth_binding_sig,
+        &payload.auth_proof_sig,
+    )?;
+
+    if let Some(current) = existing.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return auth_key_already_set(current == binding.auth_pubkey_hex);
+    }
+
+    let mut tx = pool.begin().await.map_err(|e| {
+        error!("set_card_auth_key: begin tx error: {}", e);
+        AppError::InternalError("Database error".to_string())
+    })?;
+    let result = sqlx::query(CARD_SET_AUTH_KEY_SQL)
+        .bind(&binding.auth_pubkey_hex)
+        .bind(&binding.binding_sig_hex)
+        .bind(&binding.proof_sig_hex)
+        .bind(&payload.card_id)
+        .bind(&user.account_id)
+        .execute(&mut *tx)
+        .await;
+    match result {
+        Ok(res) if res.rows_affected() == 1 => {
+            // In the same transaction as the write: the key a card signs in
+            // with never changes without its line in the audit trail.
+            crate::events::emit_event(
+                &mut tx,
+                &crate::events::AccountEvent::CardAuthKeyRegistered {
+                    account_id: user.account_id.clone(),
+                    card_id: payload.card_id.clone(),
+                },
+            )
+            .await?;
+            tx.commit().await.map_err(|e| {
+                error!("set_card_auth_key: commit error: {}", e);
+                AppError::InternalError("Database error".to_string())
+            })?;
+            info!(
+                "set_card_auth_key: card_id={} now signs in with its P-384 key",
+                payload.card_id
+            );
+            Ok(Json(CardResponse {
+                success: true,
+                message: "Authentication key registered".to_string(),
+            }))
+        }
+        // Nothing matched: the card was deleted, or another request attached
+        // a key, between the lookup and here. Refuse; nothing was written.
+        Ok(_) => auth_key_already_set(false),
+        Err(e) if is_auth_pubkey_conflict(&e) => {
+            warn!(
+                "set_card_auth_key: card_id={} refused: its key is active on another card",
+                payload.card_id
+            );
+            Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "auth_key_in_use",
+                "This authentication key is already registered on another active card",
+            ))
+        }
+        Err(e) => {
+            error!("set_card_auth_key: database error: {}", e);
+            Err(AppError::InternalError("Database error".to_string()))
+        }
+    }
+}
+
+/// The answer for a card that already has an authentication key: the same
+/// key is a repeat of a finished request, any other is refused.
+fn auth_key_already_set(same: bool) -> Result<Json<CardResponse>, AppError> {
+    if same {
+        Ok(Json(CardResponse {
+            success: true,
+            message: "Authentication key already registered".to_string(),
+        }))
+    } else {
+        Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "auth_key_already_set",
+            "This card already has an authentication key; a card's key never changes",
+        ))
+    }
+}
+
 /// Normalize the legacy `rsa_pubkey`: absent or empty is NULL (applet 0.2 has
 /// no RSA key, and the Android demo sends `""` when the read fails); anything
 /// else must still pass `validate_rsa_pubkey`.
@@ -566,6 +729,112 @@ mod tests {
             handler.find("check_stellar_fields(").unwrap()
                 < handler.find("CARD_SET_STELLAR_SQL").unwrap()
         );
+    }
+
+    /// The authentication-key attach (042): statement, bind sites, the
+    /// migration's columns and index, and the order of check and write.
+    #[test]
+    fn auth_key_attach_sql_pinned() {
+        assert_eq!(
+            CARD_SET_AUTH_KEY_SQL,
+            "UPDATE card SET auth_pubkey = $1, auth_binding_sig = $2, \
+             auth_proof_sig = $3, updated_at = CURRENT_TIMESTAMP WHERE card_id = $4 \
+             AND account_id = $5 AND is_delete = FALSE AND auth_pubkey IS NULL"
+        );
+        assert_eq!(
+            CARD_AUTH_KEY_LOOKUP_SQL,
+            "SELECT ec_pubkey, auth_pubkey::TEXT FROM card WHERE card_id = $1 \
+             AND account_id = $2 AND is_delete = FALSE"
+        );
+        let binds = |anchor: &str, terminator: &str| -> Vec<&str> {
+            let start = HANDLER_SRC.find(anchor).unwrap();
+            let end = HANDLER_SRC[start..].find(terminator).unwrap() + start;
+            HANDLER_SRC[start..end]
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with(".bind("))
+                .collect()
+        };
+        assert_eq!(
+            binds("sqlx::query(CARD_SET_AUTH_KEY_SQL)", ".execute("),
+            [
+                ".bind(&binding.auth_pubkey_hex)",
+                ".bind(&binding.binding_sig_hex)",
+                ".bind(&binding.proof_sig_hex)",
+                ".bind(&payload.card_id)",
+                ".bind(&user.account_id)"
+            ]
+        );
+        assert_eq!(
+            binds(
+                "sqlx::query_as(CARD_AUTH_KEY_LOOKUP_SQL)",
+                ".fetch_optional("
+            ),
+            [".bind(&payload.card_id)", ".bind(&user.account_id)"]
+        );
+        let ddl = include_str!("../../migrations/042_p384_pq_suites.sql");
+        assert!(ddl.contains("ADD COLUMN IF NOT EXISTS auth_pubkey CHAR(194)"));
+        assert!(ddl.contains("ADD COLUMN IF NOT EXISTS auth_binding_sig VARCHAR(144)"));
+        assert!(ddl.contains("ADD COLUMN IF NOT EXISTS auth_proof_sig VARCHAR(208)"));
+        // The stored key is lowercase (what `check_auth_key_fields` accepts),
+        // which is what the CHECK and the uniqueness index compare.
+        assert!(ddl.contains("auth_pubkey ~ '^04[0-9a-f]{192}$'"));
+        assert!(ddl.contains(&format!(
+            "CREATE UNIQUE INDEX IF NOT EXISTS {AUTH_PUBKEY_INDEX}\n    \
+             ON card(auth_pubkey) WHERE is_delete = FALSE AND auth_pubkey IS NOT NULL"
+        )));
+        // A certificate under a P-384 issuer fits its column.
+        assert!(ddl.contains("ALTER TABLE card ALTER COLUMN issuer_cert_hex TYPE VARCHAR(208)"));
+
+        // The cross-signatures are checked against the caller's account and
+        // the row's EC key, before anything is written.
+        let start = HANDLER_SRC.find("pub async fn set_card_auth_key(").unwrap();
+        let end = HANDLER_SRC[start..]
+            .find("\nfn auth_key_already_set")
+            .unwrap()
+            + start;
+        let handler = &HANDLER_SRC[start..end];
+        assert!(handler
+            .contains("&user.account_id,\n        &payload.card_id,\n        ec_pubkey.trim(),"));
+        assert!(!handler.contains("payload.account_id"));
+        assert!(!handler.contains("payload.ec_pubkey"));
+        assert!(
+            handler.find("check_auth_key_fields(").unwrap()
+                < handler.find("CARD_SET_AUTH_KEY_SQL").unwrap()
+        );
+        // The event rides the same transaction as the write.
+        let write = handler.find("CARD_SET_AUTH_KEY_SQL").unwrap();
+        let event = handler.find("CardAuthKeyRegistered").unwrap();
+        let commit = handler.find("tx.commit()").unwrap();
+        assert!(write < event && event < commit);
+    }
+
+    #[test]
+    fn a_card_keeps_the_authentication_key_it_has() {
+        assert!(auth_key_already_set(true).unwrap().0.success);
+        let err = auth_key_already_set(false).err().unwrap();
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn set_auth_key_request_requires_every_field() {
+        let full =
+            r#"{"card_id":"00","auth_pubkey":"04","auth_binding_sig":"30","auth_proof_sig":"30"}"#;
+        assert!(serde_json::from_str::<SetCardAuthKeyRequest>(full).is_ok());
+        for missing in [
+            "card_id",
+            "auth_pubkey",
+            "auth_binding_sig",
+            "auth_proof_sig",
+        ] {
+            let mut v: serde_json::Value = serde_json::from_str(full).unwrap();
+            v.as_object_mut().unwrap().remove(missing);
+            assert!(
+                serde_json::from_value::<SetCardAuthKeyRequest>(v).is_err(),
+                "{missing} must be required"
+            );
+        }
     }
 
     #[test]

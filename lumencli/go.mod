@@ -1,6 +1,6 @@
 module lumencli
 
-go 1.26.11
+go 1.27.5
 
 require (
 	github.com/stellar/go-stellar-sdk v0.6.0

@@ -15,10 +15,14 @@ import okio.ByteString.Companion.toByteString
  * - **XFER message** (89 bytes): `"IMPALA-XFER:"(12) ‖ 0x01 ‖ programId(16) ‖ signable(60)`.
  *   ECDSA-P256/SHA-256 over this is the transfer signature; its SHA-256 is the
  *   canonical `transfer_id`.
- * - **CERT message** (114 bytes): `"IMPALA-CERT:"(12) ‖ 0x01 ‖ programId(16) ‖
+ * - **CERT message** (114 bytes): `"IMPALA-CERT:"(12) ‖ version ‖ programId(16) ‖
  *   accountId(16) ‖ currency(4) ‖ cardPubKey(65)`. The issuer's ECDSA over this
- *   is the card certificate carried in the third 72-byte slot of every transfer
- *   envelope; its SHA-256 is the `cert_id`.
+ *   is the card certificate carried in the third slot of every transfer
+ *   envelope; its SHA-256 is the `cert_id`. The version byte follows the
+ *   issuer's key and nothing else (`docs/pqc-p384.md` §5.2): `0x01` for a
+ *   P-256 issuer (ECDSA/SHA-256, DER 8..72, a 72-byte slot), `0x02` for a
+ *   P-384 issuer (ECDSA/SHA-384, DER 8..104, a 104-byte slot). The certified
+ *   key is the card's P-256 key in both.
  *
  * Both tags differ from `"IMPALA-AUTH:"` in their last four bytes at equal
  * length, so the three signing domains cannot collide.
@@ -33,8 +37,11 @@ object TransferProtocol {
     /** Transfer protocol version byte (the untagged v0 envelope is retired). */
     const val TRANSFER_VERSION: Byte = 0x01
 
-    /** Certificate message version byte. */
+    /** Certificate message version byte of a P-256 issuer. */
     const val CERT_VERSION: Byte = 0x01
+
+    /** Certificate message version byte of a P-384 issuer (applet 0.5). */
+    const val CERT_VERSION_P384: Byte = 0x02
 
     /** Largest forward jump a receiving card accepts over its last counter (shared with the bridge). */
     const val MAX_COUNTER_JUMP: Int = 1024
@@ -47,7 +54,13 @@ object TransferProtocol {
     const val XFER_MESSAGE_LENGTH = 89
     const val CERT_MESSAGE_LENGTH = 114
     const val SLOT_LENGTH = 72
+    /** The slot of a P-384 DER signature: a P-384 issuer's certificate, a card's authentication-key proof. */
+    const val SLOT_LENGTH_P384 = 104
     const val MIN_DER_LENGTH = 8
+    /** SIGN_TRANSFER_V2 response / VERIFY_TRANSFER_V2 tail under a P-256 issuer: sig(72) ‖ pubKey(65) ‖ cert(72). */
+    const val TAIL_LENGTH = 209
+    /** The same under a P-384 issuer: sig(72) ‖ pubKey(65) ‖ cert(104). */
+    const val TAIL_LENGTH_P384 = 241
 
     // Currency tags shared with the bridge's CARD_CURRENCY_TAGS. The card treats
     // the 4 bytes as opaque; these are the only tags the bridge issues.
@@ -75,8 +88,15 @@ object TransferProtocol {
         return out
     }
 
-    /** `"IMPALA-CERT:" ‖ 0x01 ‖ programId ‖ accountId ‖ currency ‖ cardPubKey` — the 114 bytes an issuer signs. */
-    fun certMessage(programId: ByteArray, accountId: ByteArray, currency: ByteArray, cardPubKey: ByteArray): ByteArray {
+    /**
+     * `"IMPALA-CERT:" ‖ version ‖ programId ‖ accountId ‖ currency ‖ cardPubKey` — the 114 bytes an issuer signs.
+     * [version] is [CERT_VERSION] for a P-256 issuer (the default) and [CERT_VERSION_P384] for a P-384 one.
+     */
+    fun certMessage(
+        programId: ByteArray, accountId: ByteArray, currency: ByteArray, cardPubKey: ByteArray,
+        version: Byte = CERT_VERSION
+    ): ByteArray {
+        require(version == CERT_VERSION || version == CERT_VERSION_P384) { "unknown certificate version $version" }
         require(programId.size == PROGRAM_ID_LENGTH) { "programId must be $PROGRAM_ID_LENGTH bytes" }
         require(accountId.size == ACCOUNT_ID_LENGTH) { "accountId must be $ACCOUNT_ID_LENGTH bytes" }
         require(currency.size == CURRENCY_LENGTH) { "currency must be $CURRENCY_LENGTH bytes" }
@@ -85,7 +105,7 @@ object TransferProtocol {
         }
         val out = ByteArray(CERT_MESSAGE_LENGTH)
         CERT_DOMAIN_TAG.copyInto(out, 0)
-        out[12] = CERT_VERSION
+        out[12] = version
         programId.copyInto(out, 13)
         accountId.copyInto(out, 29)
         currency.copyInto(out, 45)
@@ -97,17 +117,40 @@ object TransferProtocol {
     fun transferId(programId: ByteArray, signable: ByteArray): ByteString =
         xferMessage(programId, signable).toByteString().sha256()
 
-    /** SHA-256 of the CERT message — the bridge registry / revocation key of a card certificate. */
-    fun certId(programId: ByteArray, accountId: ByteArray, currency: ByteArray, cardPubKey: ByteArray): ByteString =
-        certMessage(programId, accountId, currency, cardPubKey).toByteString().sha256()
+    /**
+     * SHA-256 of the CERT message — the bridge registry / revocation key of a card certificate.
+     * SHA-256 for both versions; the version byte is inside the message.
+     */
+    fun certId(
+        programId: ByteArray, accountId: ByteArray, currency: ByteArray, cardPubKey: ByteArray,
+        version: Byte = CERT_VERSION
+    ): ByteString = certMessage(programId, accountId, currency, cardPubKey, version).toByteString().sha256()
+
+    /** The certificate version an issuer key of [issuerPubKeyLength] bytes signs: 65 → `0x01`, 97 → `0x02`. */
+    fun certVersionFor(issuerPubKeyLength: Int): Byte = when (issuerPubKeyLength) {
+        PUB_KEY_LENGTH -> CERT_VERSION
+        P384_PUB_KEY_LENGTH -> CERT_VERSION_P384
+        else -> throw IllegalArgumentException("an issuer key is a $PUB_KEY_LENGTH- or $P384_PUB_KEY_LENGTH-byte uncompressed point, not $issuerPubKeyLength bytes")
+    }
+
+    /** A 97-byte uncompressed P-384 point (`04 ‖ X ‖ Y`). */
+    const val P384_PUB_KEY_LENGTH = 97
 
     /**
      * Trims a zero-padded 72-byte DER slot (or any 8..72-byte slot) to the DER
      * signature it carries: `slot[1] + 2` bytes. Throws [IllegalArgumentException]
      * on anything that is not `30 LL …` with `8 <= LL + 2 <= slot.size`.
      */
-    fun trimDer(slot: ByteArray): ByteArray {
-        require(slot.size in MIN_DER_LENGTH..SLOT_LENGTH) { "DER slot must be $MIN_DER_LENGTH..$SLOT_LENGTH bytes, got ${slot.size}" }
+    fun trimDer(slot: ByteArray): ByteArray = trimDer(slot, SLOT_LENGTH)
+
+    /**
+     * [trimDer] for a P-384 signature: a zero-padded 104-byte slot (or any
+     * 8..104-byte slot). The DER length is still one byte (at most 102).
+     */
+    fun trimDer384(slot: ByteArray): ByteArray = trimDer(slot, SLOT_LENGTH_P384)
+
+    private fun trimDer(slot: ByteArray, max: Int): ByteArray {
+        require(slot.size in MIN_DER_LENGTH..max) { "DER slot must be $MIN_DER_LENGTH..$max bytes, got ${slot.size}" }
         require(slot[0] == 0x30.toByte()) { "DER signature must start with 0x30" }
         val len = (slot[1].toInt() and 0xFF) + 2
         require(len in MIN_DER_LENGTH..slot.size) { "DER length $len is outside $MIN_DER_LENGTH..${slot.size}" }
@@ -118,6 +161,12 @@ object TransferProtocol {
     fun padSlot72(der: ByteArray): ByteArray {
         require(der.size in MIN_DER_LENGTH..SLOT_LENGTH) { "DER signature must be $MIN_DER_LENGTH..$SLOT_LENGTH bytes, got ${der.size}" }
         return der.copyOf(SLOT_LENGTH)
+    }
+
+    /** Zero-pads a P-384 DER signature (8..104 bytes) into the fixed 104-byte wire slot. */
+    fun padSlot104(der: ByteArray): ByteArray {
+        require(der.size in MIN_DER_LENGTH..SLOT_LENGTH_P384) { "DER signature must be $MIN_DER_LENGTH..$SLOT_LENGTH_P384 bytes, got ${der.size}" }
+        return der.copyOf(SLOT_LENGTH_P384)
     }
 
     /**
@@ -237,34 +286,50 @@ class Signable(
 
 /**
  * A complete offline-verifiable transfer: the 60-byte signable plus the
- * 209-byte SIGN_TRANSFER_V2 response (`sig ‖ pubkey ‖ certificate`) with both
- * DER slots trimmed. `signable ‖ tail209()` is the 269-byte envelope a terminal
- * stores and uploads.
+ * SIGN_TRANSFER_V2 response (`sig ‖ pubkey ‖ certificate`) with both DER slots
+ * trimmed. Under a P-256 issuer the response is 209 bytes and
+ * `signable ‖ tail209()` is the 269-byte envelope a terminal stores and
+ * uploads. Under a P-384 issuer ([p384Issuer], applet 0.5) the certificate
+ * slot is 104 bytes, the response 241 and the envelope `signable ‖ tail()`
+ * 301. The transfer signature and the sender key are P-256 in both.
  */
 class TransferEnvelope(
     val signable: ByteArray,
     val signature: ByteArray,
     val pubKey: ByteArray,
-    val certificate: ByteArray
+    val certificate: ByteArray,
+    /** The certificate is a P-384 issuer's: a 104-byte slot, checked with SHA-384 over CERT version `0x02`. */
+    val p384Issuer: Boolean = false
 ) {
     init {
         require(signable.size == TransferProtocol.SIGNABLE_LENGTH) { "signable must be 60 bytes" }
         require(pubKey.size == TransferProtocol.PUB_KEY_LENGTH) { "pubKey must be 65 bytes" }
         require(signature.size in TransferProtocol.MIN_DER_LENGTH..TransferProtocol.SLOT_LENGTH) { "signature must be 8..72 bytes" }
-        require(certificate.size in TransferProtocol.MIN_DER_LENGTH..TransferProtocol.SLOT_LENGTH) { "certificate must be 8..72 bytes" }
+        val maxCertificate = if (p384Issuer) TransferProtocol.SLOT_LENGTH_P384 else TransferProtocol.SLOT_LENGTH
+        require(certificate.size in TransferProtocol.MIN_DER_LENGTH..maxCertificate) { "certificate must be 8..$maxCertificate bytes" }
     }
 
-    /** The 209-byte VERIFY_TRANSFER_V2 tail: `pad72(sig) ‖ pubKey ‖ pad72(cert)`. */
-    fun tail209(): ByteArray =
-        TransferProtocol.padSlot72(signature) + pubKey + TransferProtocol.padSlot72(certificate)
+    /** The 209-byte VERIFY_TRANSFER_V2 tail of a P-256 issuer's card: `pad72(sig) ‖ pubKey ‖ pad72(cert)`. */
+    fun tail209(): ByteArray {
+        require(!p384Issuer) { "an envelope of a P-384 issuer has a 241-byte tail: use tail()" }
+        return TransferProtocol.padSlot72(signature) + pubKey + TransferProtocol.padSlot72(certificate)
+    }
+
+    /**
+     * The VERIFY_TRANSFER_V2 tail: [tail209] under a P-256 issuer, the 241
+     * bytes `pad72(sig) ‖ pubKey ‖ pad104(cert)` under a P-384 one.
+     */
+    fun tail(): ByteArray =
+        if (p384Issuer) TransferProtocol.padSlot72(signature) + pubKey + TransferProtocol.padSlot104(certificate)
+        else tail209()
 
     /** `SHA-256(XFER message)` for this envelope under [programId]. */
     fun transferId(programId: ByteArray): ByteString = TransferProtocol.transferId(programId, signable)
 
     override fun equals(other: Any?): Boolean =
-        other is TransferEnvelope && signable.contentEquals(other.signable) && tail209().contentEquals(other.tail209())
+        other is TransferEnvelope && signable.contentEquals(other.signable) && tail().contentEquals(other.tail())
 
-    override fun hashCode(): Int = signable.contentHashCode() * 31 + tail209().contentHashCode()
+    override fun hashCode(): Int = signable.contentHashCode() * 31 + tail().contentHashCode()
 }
 
 /** GET_RECEIVE_STATE: the card's last accepted receive counter and the transfer id it belongs to. */

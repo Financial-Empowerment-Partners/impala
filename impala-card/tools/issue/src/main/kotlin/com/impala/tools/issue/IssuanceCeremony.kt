@@ -6,8 +6,10 @@ import com.impala.sdk.apdu4j.BIBO
 import com.impala.sdk.apdu4j.CommandAPDU
 import com.impala.sdk.flows.Hex
 import com.impala.sdk.flows.UuidBytes
+import com.impala.sdk.models.AuthCardKey
 import com.impala.sdk.models.CardPersonalization
 import com.impala.sdk.models.ImpalaException
+import com.impala.sdk.models.ImpalaVersion
 import com.impala.sdk.models.StellarCardKey
 import com.impala.sdk.models.TransferProtocol
 import com.impala.simulator.Jca
@@ -62,7 +64,11 @@ data class IssuanceRecord(
     val testIssuer: Boolean,
     val alreadyIssued: Boolean,
     /** The card's Stellar account id (`G…`) for SEP-10 sign-in, or null for a card without a Stellar key. */
-    val stellarAddress: String? = null
+    val stellarAddress: String? = null,
+    /** The card's P-384 authentication key (194 hex, in full), or null for a card without one. */
+    val authPubKeyHex: String? = null,
+    /** `"p256"` or `"p384"`: the curve of the issuer key the card is bound to; null when the card does not say. */
+    val issuerAlg: String? = null
 ) {
     fun lines(): List<String> = listOfNotNull(
         "card_id=$cardId",
@@ -74,7 +80,9 @@ data class IssuanceRecord(
         capSha256?.let { "cap_sha256=$it" },
         issuerVersion?.let { "issuer_version=$it" },
         "issuer=${if (testIssuer) "TEST (not redeemable)" else "bridge"}",
+        issuerAlg?.let { "issuer_alg=$it" },
         stellarAddress?.let { "stellar_address=$it" },
+        authPubKeyHex?.let { "auth_pubkey=$it" },
         "status=${if (alreadyIssued) "already-issued" else "issued"}"
     )
 }
@@ -100,10 +108,14 @@ class CeremonyRefused(message: String, cause: Throwable? = null) : RuntimeExcept
  * (7) PROVISION_PIN master + user; (8) read-back and record; (9) register the
  * card's Stellar key with the bridge (applet 0.3: the card makes the two
  * cross-signatures the bridge checks at PERSONALIZE, so this cannot ride on
- * the registration of step 5).
- * A personalized card prints its record and changes nothing on the card; step
- * 9 is repeated (the bridge answers a repeat with success), so a re-run also
- * finishes an issuance whose last step was lost. A torn PERSONALIZE re-runs
+ * the registration of step 5); (10) register the card's P-384 authentication
+ * key the same way (applet 0.5, `PUT /card/auth-key`).
+ * A personalized card prints its record and changes nothing on the card; steps
+ * 9 and 10 are repeated (the bridge answers a repeat with success), so a
+ * re-run also finishes an issuance whose last step was lost.
+ * The issuer key may be P-256 or P-384 (`docs/pqc-p384.md` §5): its length
+ * decides the certificate's version byte and hash, and a P-384 issuer is
+ * refused for an applet older than 0.5 before anything is certified. A torn PERSONALIZE re-runs
  * from part A (the applet commits all-or-nothing). A card that was
  * personalized but never got its PINs (a run that stopped between steps 6 and
  * 7) is finished from step 7: it is the one personalized card a re-run writes
@@ -146,10 +158,12 @@ class IssuanceCeremony(
                 notice("PINs provisioned (finishing a ceremony that stopped after PERSONALIZE)")
                 p = card { plain.getPersonalization() }
                 if (!p.pinProvisioned) throw CeremonyRefused("read-back does not show PIN_PROVISIONED: $p")
-                return recordFor(plain, p, versionText, alreadyIssued = false, issuerVersion = null, stellar = registerStellarKey(plain, p))
+                val stellar = registerStellarKey(plain, p)
+                return recordFor(plain, p, versionText, alreadyIssued = false, issuerVersion = null, stellar = stellar, auth = registerAuthKey(plain, version))
             }
             notice("card is already personalized; nothing to do")
-            return recordFor(plain, p, versionText, alreadyIssued = true, issuerVersion = null, stellar = registerStellarKey(plain, p))
+            val stellar = registerStellarKey(plain, p)
+            return recordFor(plain, p, versionText, alreadyIssued = true, issuerVersion = null, stellar = stellar, auth = registerAuthKey(plain, version))
         }
 
         // (2) INITIALIZE with host entropy, once.
@@ -170,23 +184,36 @@ class IssuanceCeremony(
 
         try {
             // (5) certificate
-            val cert = obtainCertificate(wireCardId, pub)
+            val cert = obtainCertificate(wireCardId, pub, version)
             if (p.programBound && !p.programId.contentEquals(cert.programId)) {
                 throw CeremonyRefused("card is bound at install to program ${Hex.encode(p.programId)}, issuer is ${Hex.encode(cert.programId)}")
             }
-            // Self-check before touching the card: the certificate verifies under the issuer key.
-            val certMsg = TransferProtocol.certMessage(cert.programId, accountBytes, currencyTag, pub)
-            if (!Jca.verifyP256(Jca.jcaPublicKey(cert.issuerPub), certMsg, cert.der)) {
+            // Self-check before touching the card: the certificate verifies under the issuer key,
+            // over the message of that key's curve (version 0x01 / SHA-256, or 0x02 / SHA-384).
+            val p384 = cert.issuerPub.size == TransferProtocol.P384_PUB_KEY_LENGTH
+            val certMsg = TransferProtocol.certMessage(
+                cert.programId, accountBytes, currencyTag, pub, TransferProtocol.certVersionFor(cert.issuerPub.size)
+            )
+            val verifies = if (p384) Jca.verifyP384(Jca.jcaPublicKey384(cert.issuerPub), certMsg, cert.der)
+            else Jca.verifyP256(Jca.jcaPublicKey(cert.issuerPub), certMsg, cert.der)
+            if (!verifies) {
                 throw CeremonyRefused("certificate does not verify under the issuer key over the CERT message")
             }
 
             // (6) PERSONALIZE A[,B],C
-            card {
-                sdk.personalize(
-                    accountBytes, currencyTag, cert.programId, cert.der,
-                    issuerPubKey = if (p.programBound) null else cert.issuerPub,
-                    initialReceiveCounter = config.initialCounter
-                )
+            try {
+                card {
+                    sdk.personalize(
+                        accountBytes, currencyTag, cert.programId, cert.der,
+                        issuerPubKey = if (p.programBound) null else cert.issuerPub,
+                        initialReceiveCounter = config.initialCounter
+                    )
+                }
+            } catch (e: CeremonyRefused) {
+                if (p384 && (e.cause as? ImpalaException)?.statusWord == 0x623D) {
+                    throw CeremonyRefused("this card has no P-384 and cannot be issued under a P-384 issuer key (SW=623D)", e.cause)
+                }
+                throw e
             }
             notice("personalized")
 
@@ -203,8 +230,9 @@ class IssuanceCeremony(
         if (!(p.personalized && p.pinProvisioned && !p.scp03KeysDefault)) {
             throw CeremonyRefused("read-back does not show PERSONALIZED|PIN_PROVISIONED|!SCP03_KEYS_DEFAULT: $p")
         }
-        // (9) the Stellar key, now that the card has signed for its identity
-        return recordFor(plain, p, versionText, alreadyIssued = false, issuerVersion = lastIssuerVersion, stellar = registerStellarKey(plain, p))
+        // (9) the Stellar key, now that the card has signed for its identity, then (10) the authentication key
+        val stellar = registerStellarKey(plain, p)
+        return recordFor(plain, p, versionText, alreadyIssued = false, issuerVersion = lastIssuerVersion, stellar = stellar, auth = registerAuthKey(plain, version))
     }
 
     /** Step 7 over an open per-card channel, which it closes: the master PIN, then the user PIN. */
@@ -269,19 +297,80 @@ class IssuanceCeremony(
         return key
     }
 
+    /**
+     * Step 10. Reads the P-384 authentication key of a card that has one
+     * (applet 0.5 on a platform with P-384), checks its two cross-signatures
+     * here, and registers it with the bridge (`PUT /card/auth-key`, holder
+     * token). An older applet is not asked. Never fatal, like step 9: a card
+     * signs in with both of its keys and the bridge goes by the P-256 one
+     * until the authentication key is registered (`docs/pqc-p384.md` §4.4),
+     * so such a card is fully issued and not locked out. A re-run repeats the
+     * step.
+     *
+     * @return the key, or null for a card without one
+     */
+    private fun registerAuthKey(sdk: ImpalaSDK, version: ImpalaVersion): AuthCardKey? {
+        if (!(version.major > 0 || version.minor >= 5)) return null
+        val key = card { sdk.getAuthKey() } ?: return null
+        notice("authentication key p384 ${Hex.encode(key.publicKey)}")
+        val (client, holderToken) = stellarRegistration() ?: return key
+        val userData = card { sdk.tx(CommandAPDU(Constants.INS_GET_USER_DATA)).data }
+        val account = userData.copyOfRange(0, 16)
+        val cardId = userData.copyOfRange(16, 32)
+        val pub = card { sdk.getECPubKey().toByteArray() }
+        val binding = key.bindingSignature
+        val proof = key.proofSignature
+        if (binding == null || proof == null ||
+            !Jca.verifyP256(Jca.jcaPublicKey(pub), AuthCardKey.bindingMessage(account, cardId, key.publicKey), binding) ||
+            !Jca.verifyP384(Jca.jcaPublicKey384(key.publicKey), AuthCardKey.proofMessage(account, cardId, pub), proof)
+        ) {
+            notice("the card's authentication key signatures do not verify; NOT registered (the card signs in with its P-256 key)")
+            return key
+        }
+        val unregistered = "the card is issued and signs in with its P-256 key until its authentication key is registered (re-run, or register it from the holder's app)"
+        try {
+            client.registerAuthKey(holderToken, Hex.encode(cardId), Hex.encode(key.publicKey), Hex.encode(binding), Hex.encode(proof))
+            notice("authentication key registered with the bridge (PUT /card/auth-key)")
+        } catch (e: BridgeException) {
+            notice("PUT /card/auth-key refused (HTTP ${e.status}${e.code?.let { " $it" } ?: ""}); $unregistered")
+        } catch (e: java.io.IOException) {
+            notice("PUT /card/auth-key failed (${e.javaClass.simpleName}); $unregistered")
+        }
+        return key
+    }
+
     private var lastIssuerVersion: Int? = null
 
     private class Cert(val der: ByteArray, val programId: ByteArray, val issuerPub: ByteArray)
 
-    private fun obtainCertificate(wireCardId: String, pub: ByteArray): Cert = when (val src = certificates) {
+    /** A P-384 issuer certifies only cards that can verify under it: applet 0.5 and later. */
+    private fun requireP384Capable(version: ImpalaVersion) {
+        if (!(version.major > 0 || version.minor >= 5)) {
+            throw CeremonyRefused("the issuer key is P-384 and applet ${version.major}.${version.minor} predates P-384 issuers (needs 0.5+)")
+        }
+    }
+
+    private fun obtainCertificate(wireCardId: String, pub: ByteArray, version: ImpalaVersion): Cert = when (val src = certificates) {
         is CertificateSource.Test -> {
+            if (src.issuer.isP384) requireP384Capable(version)
             src.registerWith?.let { (client, holderToken) -> register(client, holderToken, wireCardId, pub) }
             notice("TEST ISSUER — this card is not redeemable on any bridge; re-issue before transfer use")
-            Cert(src.issuer.certify(accountBytes, currencyTag, pub), src.issuer.programId, src.issuer.pub65)
+            Cert(src.issuer.certify(accountBytes, currencyTag, pub), src.issuer.programId, src.issuer.publicKey)
         }
         is CertificateSource.Bridge -> {
             val issuer = bridge { src.client.cardIssuer() }
                 ?: throw CeremonyRefused("the bridge has no card issuer key (GET /card-issuer: configured=false)")
+            // The key's length is what the card and the certificate follow; `alg` must agree with it.
+            val issuerKeyBytes = when (issuer.publicKeyHex.length) {
+                130 -> 65
+                194 -> 97
+                else -> throw CeremonyRefused("GET /card-issuer: the issuer key is ${issuer.publicKeyHex.length} hex characters, expected 130 (p256) or 194 (p384)")
+            }
+            val expectedAlg = if (issuerKeyBytes == 97) "p384" else "p256"
+            if (issuer.alg != null && issuer.alg != expectedAlg) {
+                throw CeremonyRefused("GET /card-issuer: alg '${issuer.alg}' does not match a $issuerKeyBytes-byte issuer key ($expectedAlg)")
+            }
+            if (issuerKeyBytes == 97) requireP384Capable(version)
             register(src.client, src.holderToken, wireCardId, pub)
             val resp = try {
                 bridge { src.client.certify(src.operatorToken, wireCardId, config.currency, src.cardMinorScale, recertify = false) }
@@ -302,7 +391,7 @@ class IssuanceCeremony(
                 throw CeremonyRefused("certificate program id differs from GET /card-issuer")
             }
             lastIssuerVersion = resp.issuerVersion
-            Cert(Hex.decode(resp.issuerCertHex), Hex.decode(programHex, 16), Hex.decode(resp.issuerPublicKeyHex, 65))
+            Cert(Hex.decode(resp.issuerCertHex), Hex.decode(programHex, 16), Hex.decode(resp.issuerPublicKeyHex, issuerKeyBytes))
         }
     }
 
@@ -338,12 +427,13 @@ class IssuanceCeremony(
 
     private fun recordFor(
         sdk: ImpalaSDK, p: CardPersonalization, version: String, alreadyIssued: Boolean, issuerVersion: Int?,
-        stellar: StellarCardKey? = null
+        stellar: StellarCardKey? = null, auth: AuthCardKey? = null
     ): IssuanceRecord {
         val userData = card { sdk.tx(CommandAPDU(Constants.INS_GET_USER_DATA)).data }
         val account = userData.copyOfRange(0, 16)
         val pub = card { sdk.getECPubKey().toByteArray() }
-        val certId = TransferProtocol.certId(p.programId, account, p.currency, pub).hex()
+        // The certificate id is over the message of the issuer's curve (version 0x02 under a P-384 issuer).
+        val certId = TransferProtocol.certId(p.programId, account, p.currency, pub, p.certVersion).hex()
         return IssuanceRecord(
             cardId = Hex.encode(userData.copyOfRange(16, 32)),
             accountUuid = UuidBytes.format(account),
@@ -355,7 +445,13 @@ class IssuanceCeremony(
             issuerVersion = issuerVersion,
             testIssuer = certificates is CertificateSource.Test,
             alreadyIssued = alreadyIssued,
-            stellarAddress = stellar?.address
+            stellarAddress = stellar?.address,
+            authPubKeyHex = auth?.let { Hex.encode(it.publicKey) },
+            issuerAlg = when {
+                p.p384Issuer -> "p384"
+                p.issuerPubKey != null -> "p256"
+                else -> null
+            }
         )
     }
 

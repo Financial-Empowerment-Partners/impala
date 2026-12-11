@@ -68,13 +68,42 @@ internal object Jca {
             verify(der)
         }
 
-    /** Encodes a JCA EC public key as a 65-byte uncompressed SEC1 point. */
-    fun uncompressedPoint(publicKey: ECPublicKey): ByteArray {
-        fun pad32(value: BigInteger): ByteArray {
-            val raw = value.toByteArray().let { if (it.size > 32) it.copyOfRange(it.size - 32, it.size) else it }
-            return ByteArray(32 - raw.size) + raw
+    fun genP384(): KeyPair =
+        KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp384r1")) }.generateKeyPair()
+
+    fun signP384(privateKey: PrivateKey, data: ByteArray): ByteArray =
+        Signature.getInstance("SHA384withECDSA").run {
+            initSign(privateKey)
+            update(data)
+            sign()
         }
-        return byteArrayOf(0x04) + pad32(publicKey.w.affineX) + pad32(publicKey.w.affineY)
+
+    fun verifyP384(publicKey: PublicKey, data: ByteArray, der: ByteArray): Boolean =
+        Signature.getInstance("SHA384withECDSA").run {
+            initVerify(publicKey)
+            update(data)
+            verify(der)
+        }
+
+    /** Reconstructs a JCA public key from a 97-byte uncompressed SEC1 point on secp384r1. */
+    fun jcaPublicKey384(uncompressed: ByteArray): PublicKey {
+        require(uncompressed.size == 97 && uncompressed[0] == 0x04.toByte())
+        val x = BigInteger(1, uncompressed.copyOfRange(1, 49))
+        val y = BigInteger(1, uncompressed.copyOfRange(49, 97))
+        val params = AlgorithmParameters.getInstance("EC")
+            .apply { init(ECGenParameterSpec("secp384r1")) }
+            .getParameterSpec(ECParameterSpec::class.java)
+        return KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(x, y), params))
+    }
+
+    /** Encodes a JCA EC public key as an uncompressed SEC1 point: 65 bytes on secp256r1, 97 on secp384r1. */
+    fun uncompressedPoint(publicKey: ECPublicKey): ByteArray {
+        val size = (publicKey.params.curve.field.fieldSize + 7) / 8
+        fun pad(value: BigInteger): ByteArray {
+            val raw = value.toByteArray().let { if (it.size > size) it.copyOfRange(it.size - size, it.size) else it }
+            return ByteArray(size - raw.size) + raw
+        }
+        return byteArrayOf(0x04) + pad(publicKey.w.affineX) + pad(publicKey.w.affineY)
     }
 
     /** Reconstructs a JCA public key from a 65-byte uncompressed SEC1 point on secp256r1. */
@@ -102,20 +131,32 @@ internal object Jca {
         CommandAPDU(0x00, Constants.INS_VERIFY_PIN.toInt(), 0x00, Constants.P2_MASTER_PIN.toInt(), pinDigits)
 }
 
-/** A program issuer: a P-256 key pair that certifies card keys and mints external senders. */
-internal class TestIssuer(val programId: ByteArray = PROGRAM_A) {
-    val keys: KeyPair = Jca.genP256()
+/**
+ * A program issuer: a key pair that certifies card keys and mints external
+ * senders. P-256 unless [p384]: a P-384 issuer signs CERT version 0x02 with
+ * SHA-384 (docs/pqc-p384.md §5). The keys it certifies are P-256 either way.
+ */
+internal class TestIssuer(val programId: ByteArray = PROGRAM_A, val p384: Boolean = false) {
+    val keys: KeyPair = if (p384) Jca.genP384() else Jca.genP256()
+
+    /** The issuer key as an uncompressed point: 65 bytes, or 97 for a P-384 issuer (the name is historical). */
     val pub65: ByteArray = Jca.uncompressedPoint(keys.public as ECPublicKey)
 
-    /** The issuer's DER signature over CERT(programId, accountId, currency, cardPub65). */
+    val certVersion: Byte get() = if (p384) TransferProtocol.CERT_VERSION_P384 else TransferProtocol.CERT_VERSION
+
+    /** The issuer's DER signature over CERT(programId, accountId, currency, cardPub65), in the version of its curve. */
     fun certify(accountId: ByteArray, currency: ByteArray, cardPub65: ByteArray): ByteArray =
-        Jca.signP256(keys.private, TransferProtocol.certMessage(programId, accountId, currency, cardPub65))
+        sign(TransferProtocol.certMessage(programId, accountId, currency, cardPub65, certVersion))
+
+    /** The issuer key's signature over arbitrary bytes, with the hash of its curve (to make certificates that should not verify). */
+    fun sign(message: ByteArray): ByteArray =
+        if (p384) Jca.signP384(keys.private, message) else Jca.signP256(keys.private, message)
 
     /** A fresh issuer-certified sending key under this program (models the bridge treasury or another card). */
     fun externalSender(accountId: ByteArray, currency: ByteArray = USDC): CertifiedKey {
         val kp = Jca.genP256()
         val pub = Jca.uncompressedPoint(kp.public as ECPublicKey)
-        return CertifiedKey(accountId, currency, kp, pub, certify(accountId, currency, pub), programId)
+        return CertifiedKey(accountId, currency, kp, pub, certify(accountId, currency, pub), programId, p384)
     }
 }
 
@@ -126,10 +167,11 @@ internal class CertifiedKey(
     val keys: KeyPair,
     val pub65: ByteArray,
     val cert: ByteArray,
-    val programId: ByteArray
+    val programId: ByteArray,
+    val p384Issuer: Boolean = false
 ) {
     fun sign(signable: ByteArray): ByteArray = Jca.signP256(keys.private, TransferProtocol.xferMessage(programId, signable))
-    fun envelope(signable: ByteArray): TransferEnvelope = TransferEnvelope(signable, sign(signable), pub65, cert)
+    fun envelope(signable: ByteArray): TransferEnvelope = TransferEnvelope(signable, sign(signable), pub65, cert, p384Issuer)
 }
 
 /** Per-test monotone send-sequence source (dateTime allocator). */

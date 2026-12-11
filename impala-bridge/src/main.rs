@@ -1,5 +1,6 @@
 mod admin_webhook_delivery;
 mod auth;
+mod cardkey;
 mod client_source;
 mod config;
 mod constants;
@@ -27,6 +28,7 @@ mod redis_helpers;
 mod seed_protect;
 mod sep10;
 mod session;
+mod sigsuite;
 mod sns;
 mod ssrf;
 mod stellar;
@@ -270,13 +272,23 @@ async fn run_server(
         Arc::new(config.admin_account_ids.clone());
     info!("Admin allowlist: {} account(s) configured", admin_ids.len());
 
-    let mfa_cfg = Arc::new(mfa::MfaConfig::from_config(&config));
+    let device_key_policy = match config::validate_device_key_policy(&config) {
+        Ok(policy) => policy,
+        Err(msg) => {
+            error!("{}", msg);
+            std::process::exit(1);
+        }
+    };
+    let mfa_cfg = Arc::new(mfa::MfaConfig::from_config(&config, &device_key_policy));
     info!(
-        "MFA policy: {} required role(s), max-age {}s, card-PIN trust '{}', device biometric '{}'",
+        "MFA policy: {} required role(s), max-age {}s, card-PIN trust '{}', device biometric '{}', \
+         device-key suites enroll [{}] accept [{}]",
         mfa_cfg.required_roles.len(),
         mfa_cfg.max_age_secs,
         config.mfa_card_pin_trust,
         config.mfa_device_biometric,
+        suite_names(&device_key_policy.enroll),
+        suite_names(&device_key_policy.accept),
     );
 
     // Stellar network configuration
@@ -693,6 +705,7 @@ async fn run_server(
         // Attach a Stellar key to a card registered before it was
         // personalized (owner only; both cross-signatures verified).
         .route("/card/stellar-key", put(card::set_card_stellar_key))
+        .route("/card/auth-key", put(card::set_card_auth_key))
         .route(
             "/mfa",
             post(mfa_handlers::enroll_mfa).get(mfa_handlers::get_mfa),
@@ -986,7 +999,7 @@ async fn run_server(
         ));
     // The SEP-10 public sub-router (sep10-authentication.md §4.3): merged
     // AFTER the global CORS / 1 MB limit / timeout so those never wrap it —
-    // it carries its own 16 KiB limit, 10 s timeout and wildcard CORS, and
+    // it carries its own 24 KiB limit, 10 s timeout and wildcard CORS, and
     // every response it produces (errors included) carries ACAO — and BEFORE
     // the compression, request-id, metrics, security-header and Extension
     // layers, which still reach its handlers.
@@ -1341,6 +1354,15 @@ async fn run_server(
 /// run concurrently regardless of the order they are awaited in, and a loop
 /// still running at the deadline is named in the log and left to the
 /// watchdog's force-exit.
+/// Suite names for a log line.
+fn suite_names(suites: &[sigsuite::Suite]) -> String {
+    suites
+        .iter()
+        .map(|s| s.name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 async fn drain_background(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(constants::SHUTDOWN_DRAIN_DEADLINE_SECS);

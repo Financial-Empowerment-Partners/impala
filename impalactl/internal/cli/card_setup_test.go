@@ -87,7 +87,9 @@ func perCardKeys(t *testing.T, kmkHex string, cardID [16]byte) [48]byte {
 	return out
 }
 
-// initialize puts a blank fake card in the state INITIALIZE leaves.
+// initialize puts a blank fake card in the state INITIALIZE leaves: its
+// P-256 key, its Stellar key and (applet 0.5 on a platform with P-384) its
+// P-384 authentication key.
 func initialize(t *testing.T, c *cardtest.Card) {
 	t.Helper()
 	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -96,6 +98,11 @@ func initialize(t *testing.T, c *cardtest.Card) {
 	}
 	_, st, _ := ed25519.GenerateKey(rand.Reader)
 	c.EC, c.Stellar = ec, st
+	if c.Minor >= 5 && !c.NoP384 {
+		if c.Auth, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader); err != nil {
+			t.Fatal(err)
+		}
+	}
 	c.Flags |= cardtest.FlagInitialized
 }
 
@@ -113,10 +120,13 @@ func TestCardSetupIssuesAFactoryCard(t *testing.T) {
 	if code := e.run("--json", "--currency", "USDC", "--card-minor-scale", "6", "--initial-counter", "9"); code != 0 {
 		t.Fatalf("exit = %d:\n%s", code, e.h.stderr())
 	}
-	want := "SELECT GET_VERSION GET_PERSONALIZATION INITIALIZE GET_USER_DATA GET_EC_PUB_KEY " +
+	// Applet 0.5: GET_PERSONALIZATION asks for the wide layout (P1 02) and
+	// the card's P-384 authentication key is read (GET_AUTH_KEY key, proof)
+	// between the Stellar key and the record's reads, as the reference tool does.
+	want := "SELECT GET_VERSION GET_PERSONALIZATION P1=02 INITIALIZE GET_USER_DATA GET_EC_PUB_KEY " +
 		"INITIALIZE_UPDATE INITIALIZE_UPDATE EXTERNAL_AUTHENTICATE P1=33 APPLET_UPDATE INITIALIZE_UPDATE EXTERNAL_AUTHENTICATE P1=33 " +
 		"PERSONALIZE P1=01 PERSONALIZE P1=02 PERSONALIZE P1=03 PROVISION_PIN PROVISION_PIN " +
-		"GET_PERSONALIZATION GET_STELLAR_KEY GET_USER_DATA GET_EC_PUB_KEY"
+		"GET_PERSONALIZATION P1=02 GET_STELLAR_KEY GET_AUTH_KEY GET_AUTH_KEY P1=01 GET_USER_DATA GET_EC_PUB_KEY"
 	if got := commands(c); got != want {
 		t.Errorf("commands:\n got %s\nwant %s", got, want)
 	}
@@ -166,8 +176,8 @@ func TestCardSetupIssuesAFactoryCard(t *testing.T) {
 	if code := e.run("--json"); code != 0 {
 		t.Fatalf("re-run exit = %d:\n%s", code, e.h.stderr())
 	}
-	if got := strings.Join(c.Log()[before:], " "); got != "SELECT P1=04 GET_VERSION P1=00 GET_PERSONALIZATION P1=00 "+
-		"GET_STELLAR_KEY P1=00 GET_USER_DATA P1=00 GET_EC_PUB_KEY P1=00" {
+	if got := strings.Join(c.Log()[before:], " "); got != "SELECT P1=04 GET_VERSION P1=00 GET_PERSONALIZATION P1=02 "+
+		"GET_STELLAR_KEY P1=00 GET_AUTH_KEY P1=00 GET_AUTH_KEY P1=01 GET_USER_DATA P1=00 GET_EC_PUB_KEY P1=00" {
 		t.Errorf("re-run commands: %s", got)
 	}
 	again := e.record(t)
@@ -275,9 +285,9 @@ func TestCardSetupResumesATornIssuance(t *testing.T) {
 			t.Fatalf("resume exit = %d:\n%s", code, e.h.stderr())
 		}
 		got := strings.Join(c.Log()[before:], " ")
-		want := "SELECT P1=04 GET_VERSION P1=00 GET_PERSONALIZATION P1=00 GET_USER_DATA P1=00 INITIALIZE_UPDATE P1=00 " +
-			"EXTERNAL_AUTHENTICATE P1=33 PROVISION_PIN P1=00 PROVISION_PIN P1=00 GET_PERSONALIZATION P1=00 " +
-			"GET_STELLAR_KEY P1=00 GET_USER_DATA P1=00 GET_EC_PUB_KEY P1=00"
+		want := "SELECT P1=04 GET_VERSION P1=00 GET_PERSONALIZATION P1=02 GET_USER_DATA P1=00 INITIALIZE_UPDATE P1=00 " +
+			"EXTERNAL_AUTHENTICATE P1=33 PROVISION_PIN P1=00 PROVISION_PIN P1=00 GET_PERSONALIZATION P1=02 " +
+			"GET_STELLAR_KEY P1=00 GET_AUTH_KEY P1=00 GET_AUTH_KEY P1=01 GET_USER_DATA P1=00 GET_EC_PUB_KEY P1=00"
 		if got != want {
 			t.Errorf("resume commands:\n got %s\nwant %s", got, want)
 		}
@@ -419,7 +429,7 @@ func TestCardSetupConfirmationShowsWhatHappens(t *testing.T) {
 	if code := e.run(); code != 1 {
 		t.Fatalf("exit = %d", code)
 	}
-	if got := commands(c); got != "SELECT GET_VERSION GET_PERSONALIZATION" {
+	if got := commands(c); got != "SELECT GET_VERSION GET_PERSONALIZATION P1=02" {
 		t.Errorf("commands before the confirmation: %s", got)
 	}
 	for _, want := range []string{"blank", setupAccount, "network pubnet", "XLM, card minor scale 7",
@@ -496,7 +506,7 @@ func TestCardSetupBridgeRefusalsThatAreNotFatal(t *testing.T) {
 		}
 		var got map[string]any
 		_ = json.Unmarshal(e.h.out.Bytes(), &got)
-		if v, ok := got["stellar_key"]; !ok || v != nil || c.Received("GET_STELLAR_KEY") || e.b.called("PUT ") != 0 {
+		if v, ok := got["stellar_key"]; !ok || v != nil || c.Received("GET_STELLAR_KEY") || e.b.called("PUT /card/stellar-key") != 0 {
 			t.Errorf("record %s", e.h.stdout())
 		}
 	})
@@ -675,13 +685,25 @@ func TestCardSetupRecordSchemaIsPinned(t *testing.T) {
 		StellarKey: &cardSetupStellar{Address: "G", Engine: "soft", Registered: false, Note: "n"}, Status: "issued"})
 	want := `{"card_id":"c","account_id":"a","program_id":"p","currency":"XLM","cert_id":"i","applet":"0.4",` +
 		`"applet_hash":"h","cap_sha256":"s","issuer_version":1,"stellar_key":{"address":"G","engine":"soft",` +
-		`"registered":false,"note":"n"},"status":"issued"}`
+		`"registered":false,"note":"n"},"status":"issued","auth_key":null}`
 	if string(b) != want {
 		t.Errorf("schema:\n got %s\nwant %s", b, want)
 	}
+	// The fields appended with applet 0.5 come after every older one.
+	b, _ = json.Marshal(cardSetupRecord{CardID: "c", Status: "issued", IssuerAlg: "p384",
+		AuthKey: &cardSetupAuth{Alg: "p384", PublicKey: "04", Registered: true}})
+	if !strings.HasSuffix(string(b), `"stellar_key":null,"status":"issued","issuer_alg":"p384",`+
+		`"auth_key":{"alg":"p384","public_key":"04","registered":true}}`) {
+		t.Errorf("appended fields: %s", b)
+	}
+	b, _ = json.Marshal(cardSetupAuth{Alg: "p384", PublicKey: "04", Note: "n"})
+	if string(b) != `{"alg":"p384","public_key":"04","registered":false,"note":"n"}` {
+		t.Errorf("auth_key schema: %s", b)
+	}
 	b, _ = json.Marshal(cardSetupRecord{Status: "already-issued"})
 	if !strings.Contains(string(b), `"stellar_key":null`) || strings.Contains(string(b), "cap_sha256") ||
-		strings.Contains(string(b), "issuer_version") {
+		strings.Contains(string(b), "issuer_version") || strings.Contains(string(b), "issuer_alg") ||
+		!strings.Contains(string(b), `"auth_key":null`) {
 		t.Errorf("omissions: %s", b)
 	}
 }

@@ -266,6 +266,61 @@ class CardPlatformTest {
         }
     }
 
+    // ------------------------------------------------------------------ P-384 (any level)
+
+    @Test
+    fun `P-384 is there or not, per card, through both of the applet's requests`() {
+        fun jdkVerify384(w: ByteArray, msg: ByteArray, der: ByteArray): Boolean {
+            val params = java.security.AlgorithmParameters.getInstance("EC").apply { init(java.security.spec.ECGenParameterSpec("secp384r1")) }
+                .getParameterSpec(java.security.spec.ECParameterSpec::class.java)
+            val point = java.security.spec.ECPoint(BigInteger(1, w.copyOfRange(1, 49)), BigInteger(1, w.copyOfRange(49, 97)))
+            val key = KeyFactory.getInstance("EC").generatePublic(java.security.spec.ECPublicKeySpec(point, params))
+            return java.security.Signature.getInstance("SHA384withECDSA").run { initVerify(key); update(msg); verify(der) }
+        }
+        // Without it: the signature algorithm and every 384-bit EC key object are refused, as an
+        // optional algorithm is (NO_SUCH_ALGORITHM), and nothing else is.
+        for (platform in listOf(CardPlatform.JC305_NO_P384, CardPlatform.JC32_NO_P384)) {
+            assertFalse(platform.ecFp384(), platform.name())
+            on(platform) {
+                assertEquals(CryptoException.NO_SUCH_ALGORITHM, crypto { Signature.getInstance(Signature.ALG_ECDSA_SHA_384, false) })
+                assertEquals(CryptoException.NO_SUCH_ALGORITHM, crypto { KeyBuilder.buildKey(KeyBuilder.TYPE_EC_FP_PUBLIC, KeyBuilder.LENGTH_EC_FP_384, false) })
+                assertEquals(CryptoException.NO_SUCH_ALGORITHM, crypto { KeyBuilder.buildKey(KeyBuilder.TYPE_EC_FP_PRIVATE, KeyBuilder.LENGTH_EC_FP_384, false) })
+                assertEquals(CryptoException.NO_SUCH_ALGORITHM, crypto { SecP384r1.newKeyPair() })
+                // P-256 and its signature are on every card: the applet does not install without them.
+                Signature.getInstance(Signature.ALG_ECDSA_SHA_256, false)
+                SecP256r1.newKeyPair().genKeyPair()
+                MessageDigest.getInstance(MessageDigest.ALG_SHA_512, false)
+            }
+        }
+        // With it (every other model, at every level): a key generated on the applet's explicit
+        // domain parameters signs what the JDK verifies under secp384r1 with SHA-384.
+        for (platform in listOf(CardPlatform.JC305, CardPlatform.JC31, CardPlatform.JC32, CardPlatform.JC305_SMALL_RAM)) {
+            assertTrue(platform.ecFp384(), platform.name())
+            on(platform) {
+                val pair = SecP384r1.newKeyPair()
+                pair.genKeyPair()
+                val w = ByteArray(97)
+                assertEquals(97, (pair.public as ECPublicKey).getW(w, 0).toInt())
+                val signature = Signature.getInstance(Signature.ALG_ECDSA_SHA_384, false)
+                signature.init(pair.private, Signature.MODE_SIGN)
+                val msg = ByteArray(110) { it.toByte() }
+                val der = ByteArray(104)
+                val length = signature.sign(msg, 0, msg.size.toShort(), der, 0).toInt()
+                assertTrue(length in 8..104, "a P-384 DER signature fits its 104-byte slot: $length")
+                assertTrue(jdkVerify384(w, msg, der.copyOf(length)), platform.name())
+                // The same object verifies, and a changed message does not.
+                signature.init(pair.public, Signature.MODE_VERIFY)
+                assertTrue(signature.verify(msg, 0, msg.size.toShort(), der, 0, length.toShort()))
+                msg[0] = 1
+                assertFalse(signature.verify(msg, 0, msg.size.toShort(), der, 0, length.toShort()))
+            }
+        }
+        // A copy keeps the answer, and the builder changes it.
+        assertFalse(CardPlatform.JC305_NO_P384.toBuilder("x-copy").build().ecFp384())
+        assertTrue(CardPlatform.JC305_NO_P384.toBuilder("x-back").ecFp384(true).build().ecFp384())
+        assertFalse(CardPlatform.JC31.toBuilder("x-jc31-no-p384").ecFp384(false).build().ecFp384())
+    }
+
     /**
      * jcardsim has no transient EC private keys, so no simulated card has
      * them and the software engine's nonce key is always its fallback here (a

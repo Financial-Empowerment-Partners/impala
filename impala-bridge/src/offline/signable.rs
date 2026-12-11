@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::constants::{
-    CARD_CERT_DOMAIN_PREFIX, CARD_CERT_MESSAGE_LEN, CARD_CERT_VERSION, CARD_CURRENCY_TAGS,
-    CARD_PROGRAM_ID_LEN, CARD_SIGNABLE_LEN, CARD_TRANSFER_PROTOCOL_VERSION,
-    CARD_XFER_DOMAIN_PREFIX, CARD_XFER_MESSAGE_LEN,
+    CARD_CERT_DOMAIN_PREFIX, CARD_CERT_MESSAGE_LEN, CARD_CURRENCY_TAGS, CARD_PROGRAM_ID_LEN,
+    CARD_SIGNABLE_LEN, CARD_TRANSFER_PROTOCOL_VERSION, CARD_XFER_DOMAIN_PREFIX,
+    CARD_XFER_MESSAGE_LEN,
 };
 
 /// Uncompressed SEC1 P-256 point length (`04 ‖ X ‖ Y`).
@@ -28,8 +28,12 @@ pub(crate) fn currency_tag(bucket: &str) -> Option<[u8; 4]> {
         .map(|(_, tag)| *tag)
 }
 
-/// `"IMPALA-CERT:" ‖ 0x01 ‖ programId(16) ‖ account(16) ‖ tag(4) ‖ cardPubKey(65)` — 114 bytes.
+/// `"IMPALA-CERT:" ‖ version ‖ programId(16) ‖ account(16) ‖ tag(4) ‖ cardPubKey(65)` — 114 bytes.
+/// `version` is the issuer key's (`IssuerAlg::cert_version`): `0x01` under a
+/// P-256 issuer, `0x02` under a P-384 one. The certified key is the card's
+/// P-256 transfer key in both.
 pub(crate) fn card_cert_message(
+    version: u8,
     program_id: &[u8; CARD_PROGRAM_ID_LEN],
     account: &Uuid,
     tag: [u8; 4],
@@ -37,7 +41,7 @@ pub(crate) fn card_cert_message(
 ) -> [u8; CARD_CERT_MESSAGE_LEN] {
     let mut out = [0u8; CARD_CERT_MESSAGE_LEN];
     out[..12].copy_from_slice(CARD_CERT_DOMAIN_PREFIX);
-    out[12] = CARD_CERT_VERSION;
+    out[12] = version;
     out[13..29].copy_from_slice(program_id);
     out[29..45].copy_from_slice(account.as_bytes());
     out[45..49].copy_from_slice(&tag);
@@ -84,22 +88,6 @@ pub(crate) fn pad72(der: &[u8]) -> Option<[u8; SLOT_LEN]> {
     Some(out)
 }
 
-/// ECDSA-P256/SHA-256 (ASN.1 DER) over `msg` under a 65-byte uncompressed point.
-pub(crate) fn verify_p256(pubkey: &[u8], msg: &[u8], der: &[u8]) -> bool {
-    if pubkey.len() != POINT_LEN || pubkey[0] != 0x04 {
-        return false;
-    }
-    if der.len() < MIN_DER_LEN || der.len() > SLOT_LEN {
-        return false;
-    }
-    aws_lc_rs::signature::UnparsedPublicKey::new(
-        &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
-        pubkey,
-    )
-    .verify(msg, der)
-    .is_ok()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -130,6 +118,7 @@ pub(crate) mod tests {
     fn cert_message_golden() {
         let point: [u8; 65] = hex::decode(G_POINT_HEX).unwrap().try_into().unwrap();
         let msg = card_cert_message(
+            crate::constants::CARD_CERT_VERSION,
             &PROGRAM,
             &Uuid::parse_str(ACCOUNT).unwrap(),
             currency_tag("USDC").unwrap(),
@@ -140,6 +129,35 @@ pub(crate) mod tests {
             cert_id_hex(&msg),
             "82cb580b058873f2554b100cfee07bc7ef7fa5def3ddc477e333f2f60258b77b"
         );
+    }
+
+    /// Certificate version 2 (a P-384 issuer): the same bytes with `0x02` at
+    /// offset 12. The literals are shared with the card SDK's golden test.
+    #[test]
+    fn cert_message_v2_golden() {
+        let point: [u8; 65] = hex::decode(G_POINT_HEX).unwrap().try_into().unwrap();
+        let v1 = card_cert_message(
+            crate::constants::CARD_CERT_VERSION,
+            &PROGRAM,
+            &Uuid::parse_str(ACCOUNT).unwrap(),
+            currency_tag("USDC").unwrap(),
+            &point,
+        );
+        let v2 = card_cert_message(
+            crate::constants::CARD_CERT_VERSION_P384,
+            &PROGRAM,
+            &Uuid::parse_str(ACCOUNT).unwrap(),
+            currency_tag("USDC").unwrap(),
+            &point,
+        );
+        assert_eq!(hex::encode(v2), "494d50414c412d434552543a02a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00112233445566778899aabbccddeeff55534443046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+        assert_eq!(
+            cert_id_hex(&v2),
+            "4920434f5a147ce4560b8498ab845d06e1692c02bad40483e8e94f864b880f4c"
+        );
+        assert_eq!(v1[..12], v2[..12]);
+        assert_eq!(v1[13..], v2[13..]);
+        assert_ne!(cert_id_hex(&v1), cert_id_hex(&v2));
     }
 
     #[test]
@@ -167,6 +185,10 @@ pub(crate) mod tests {
         let p = pad72(&[0x30, 0x06, 1, 2, 3, 4, 5, 6]).unwrap();
         assert_eq!(&p[..8], &[0x30, 0x06, 1, 2, 3, 4, 5, 6]);
         assert!(p[8..].iter().all(|b| *b == 0));
+    }
+
+    fn verify_p256(pubkey: &[u8], msg: &[u8], der: &[u8]) -> bool {
+        crate::sigsuite::Suite::P256.verify(pubkey, msg, der)
     }
 
     #[test]

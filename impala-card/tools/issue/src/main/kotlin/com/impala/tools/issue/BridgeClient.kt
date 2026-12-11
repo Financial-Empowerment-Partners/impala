@@ -25,13 +25,19 @@ data class CertifyResponse(
     val cardMinorScale: Int
 )
 
-/** Public `GET /card-issuer`. */
+/**
+ * Public `GET /card-issuer`. [alg] is the issuer key's curve, `"p256"` or
+ * `"p384"` (`docs/pqc-p384.md` §5.1); a bridge from before that field answers
+ * without it and its key is P-256. [publicKeyHex] is 130 hex characters for
+ * P-256 and 194 for P-384.
+ */
 data class CardIssuerInfo(
     val version: Int,
     val publicKeyHex: String,
     val fingerprint: String?,
     val redemptionUuid: String?,
-    val programIdHex: String
+    val programIdHex: String,
+    val alg: String? = null
 )
 
 /** The bridge calls the ceremony makes. Bearer tokens are passed per call and never stored or printed. */
@@ -49,6 +55,16 @@ interface BridgeClient {
      * verifies both; repeating the call for the same key succeeds.
      */
     fun registerStellarKey(holderToken: String, cardId: String, stellarAddress: String, bindingSigHex: String, proofSigHex: String)
+
+    /**
+     * `PUT /card/auth-key` under the holder's bearer token: registers the
+     * P-384 authentication key of a card that is already registered (the card
+     * makes its two cross-signatures at personalization, after `POST /card`).
+     * [authPubKeyHex] is the 97-byte point (194 hex), the signatures trimmed
+     * DER. The bridge verifies both; repeating the call for the same key
+     * succeeds.
+     */
+    fun registerAuthKey(holderToken: String, cardId: String, authPubKeyHex: String, bindingSigHex: String, proofSigHex: String)
 
     /** `POST /admin/cards/{card_id}/certificate` under the operator's bearer token (ManageKeys). */
     fun certify(operatorToken: String, cardId: String, currency: String, cardMinorScale: Int, recertify: Boolean): CertifyResponse
@@ -102,6 +118,24 @@ class HttpBridgeClient(baseUrl: String, private val timeout: Duration = Duration
         }
     }
 
+    override fun registerAuthKey(holderToken: String, cardId: String, authPubKeyHex: String, bindingSigHex: String, proofSigHex: String) {
+        val body = JsonObject().apply {
+            addProperty("card_id", cardId)
+            addProperty("auth_pubkey", authPubKeyHex)
+            addProperty("auth_binding_sig", bindingSigHex)
+            addProperty("auth_proof_sig", proofSigHex)
+        }
+        val resp = send(
+            HttpRequest.newBuilder(URI.create("$base/card/auth-key"))
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString(gson.toJson(body))),
+            holderToken
+        )
+        if (resp.get("success")?.asBoolean == false) {
+            throw BridgeException(200, null, resp.get("message")?.asString ?: "authentication key registration refused")
+        }
+    }
+
     override fun certify(operatorToken: String, cardId: String, currency: String, cardMinorScale: Int, recertify: Boolean): CertifyResponse {
         val body = JsonObject().apply {
             addProperty("currency", currency)
@@ -129,7 +163,8 @@ class HttpBridgeClient(baseUrl: String, private val timeout: Duration = Duration
             publicKeyHex = o.str("public_key_hex") ?: throw BridgeException(200, null, "card-issuer lacks public_key_hex"),
             fingerprint = o.str("fingerprint"),
             redemptionUuid = o.str("redemption_uuid"),
-            programIdHex = o.str("program_id_hex") ?: throw BridgeException(200, null, "card-issuer lacks program_id_hex")
+            programIdHex = o.str("program_id_hex") ?: throw BridgeException(200, null, "card-issuer lacks program_id_hex"),
+            alg = o.str("alg")
         )
     }
 
