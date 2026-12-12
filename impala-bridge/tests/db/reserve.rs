@@ -258,3 +258,136 @@ async fn reconciliation_snapshot_daily_anchor_admits_one_row_per_date() {
     assert_eq!(daily_rows, 1);
     db.finish().await;
 }
+
+const RESERVE_WATCH_SRC: &str = include_str!("../../src/exchange/reserve_watch.rs");
+
+/// 042: the dust credit, the gas-reserve read and its alert latch, run as
+/// the binary runs them.
+#[tokio::test]
+#[ignore]
+async fn dust_credit_and_gas_reserve_run_against_the_schema() {
+    let Some(db) = harness::fresh().await else {
+        return;
+    };
+    for (currency, available, held) in [
+        ("XLM", 40_000_000i64, 9_000_000i64),
+        ("USDC", 1_000_000_000, 500_000_000),
+        ("USDT0", 700, 0),
+        ("USD", 123_456, 0),
+    ] {
+        sqlx::query("UPDATE conversion_reserve SET available = $2, held = $3 WHERE currency = $1")
+            .bind(currency)
+            .bind(available)
+            .bind(held)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    // Stablecoins count in full (available + held); lumens count only what
+    // is available; USD and an unconfigured stablecoin count for nothing.
+    let gas_sql = sql_const(RESERVE_SRC, "RESERVE_GAS_STATUS_SQL");
+    let usdc_only: (i64, i64) = sqlx::query_as(&gas_sql)
+        .bind(vec!["USDC".to_string()])
+        .bind("XLM")
+        .fetch_one(&db.pool)
+        .await
+        .expect("gas status");
+    assert_eq!(usdc_only, (1_500_000_000, 40_000_000));
+    let both: (i64, i64) = sqlx::query_as(&gas_sql)
+        .bind(vec!["USDC".to_string(), "USDT0".to_string()])
+        .bind("XLM")
+        .fetch_one(&db.pool)
+        .await
+        .expect("gas status with USDT0");
+    assert_eq!(both, (1_500_000_700, 40_000_000));
+
+    // A dust credit: bucket apply + one `dust_deposit` line under the
+    // payment's paging token.
+    let entry_sql = sql_const(RESERVE_SRC, "RESERVE_ENTRY_INSERT_SQL");
+    let apply_sql = sql_const(RESERVE_SRC, "RESERVE_BUCKET_APPLY_SQL");
+    let dust_row = |kind: &'static str, balance_after: i64| {
+        sqlx::query(&entry_sql)
+            .bind("XLM")
+            .bind(kind)
+            .bind(1_000i64)
+            .bind(0i64)
+            .bind(balance_after)
+            .bind(9_000_000i64)
+            .bind(Option::<Uuid>::None)
+            .bind(Option::<String>::None)
+            .bind(Some(hash(7)))
+            .bind(Some("283239087282847745".to_string()))
+            .bind(Option::<String>::None)
+            .bind(Option::<String>::None)
+            .bind(Option::<Uuid>::None)
+            .bind(Option::<Uuid>::None)
+            .bind(Option::<Uuid>::None)
+            .bind(Some(harness::g_addr(3)))
+            .bind(Option::<String>::None)
+    };
+    let mut tx = db.pool.begin().await.unwrap();
+    let applied: Option<(i64, i64, i64)> = sqlx::query_as(&apply_sql)
+        .bind("XLM")
+        .bind(1_000i64)
+        .bind(0i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(applied, Some((40_001_000, 9_000_000, 0)));
+    dust_row("dust_deposit", 40_001_000)
+        .execute(&mut *tx)
+        .await
+        .expect("042 admits the dust_deposit kind");
+    tx.commit().await.unwrap();
+    assert_eq!(bucket(&db.pool, "XLM").await, (40_001_000, 9_000_000));
+
+    // The same payment replayed: the paging-token anchor refuses the line,
+    // and the credit rolls back with it.
+    let mut tx = db.pool.begin().await.unwrap();
+    let _: Option<(i64, i64, i64)> = sqlx::query_as(&apply_sql)
+        .bind("XLM")
+        .bind(1_000i64)
+        .bind(0i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+    let err = dust_row("dust_deposit", 40_002_000)
+        .execute(&mut *tx)
+        .await
+        .expect_err("one credit per on-chain payment");
+    assert_eq!(
+        unique_violation(&err),
+        "uq_conversion_reserve_entry_paging_token"
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(bucket(&db.pool, "XLM").await, (40_001_000, 9_000_000));
+
+    // No row reached the unmatched queue, and no event was written.
+    let unmatched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversion_reserve_unmatched")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(unmatched, 0);
+
+    // The alert latch flips once per crossing, in both directions.
+    let short_sql = sql_const(RESERVE_WATCH_SRC, "GAS_SHORT_LATCH_SQL");
+    let restored_sql = sql_const(RESERVE_WATCH_SRC, "GAS_RESTORED_LATCH_SQL");
+    let run = |sql: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(&sql)
+                .execute(&pool)
+                .await
+                .expect("latch")
+                .rows_affected()
+        }
+    };
+    assert_eq!(run(restored_sql.clone()).await, 0, "whole to begin with");
+    assert_eq!(run(short_sql.clone()).await, 1);
+    assert_eq!(run(short_sql.clone()).await, 0, "already short");
+    assert_eq!(run(restored_sql.clone()).await, 1);
+    assert_eq!(run(restored_sql).await, 0, "already whole");
+    assert_eq!(run(short_sql).await, 1, "a second crossing alerts again");
+    db.finish().await;
+}

@@ -1886,6 +1886,32 @@ pub struct ReserveStatusResponse {
     pub buckets: Vec<ReserveBucketView>,
     pub policies: Vec<ReservePolicyView>,
     pub pending: ReservePendingCounts,
+    /// The lumen gas reserve and the deposit threshold; absent when the
+    /// reserve is not configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gas: Option<ReserveGasView>,
+}
+
+/// The lumens kept behind the stablecoin holdings for fees (042), in
+/// stroops. `required_minor` is the larger of `min_minor` and
+/// `xlm_per_stablecoin_minor` lumens per whole stablecoin unit held.
+#[derive(Debug, Serialize)]
+pub struct ReserveGasView {
+    /// `RESERVE_GAS_MIN_XLM`.
+    pub min_minor: i64,
+    /// `RESERVE_GAS_XLM_PER_STABLECOIN`, stroops per whole stablecoin unit.
+    pub xlm_per_stablecoin_minor: i64,
+    /// Ledger total (available + held) across the configured stablecoins.
+    pub stablecoin_total_minor: i64,
+    pub required_minor: i64,
+    /// The XLM bucket's `available`.
+    pub xlm_available_minor: i64,
+    pub shortfall_minor: i64,
+    /// True while the reserve takes no new orders for want of lumens.
+    pub short: bool,
+    /// `RESERVE_MIN_XLM_DEPOSIT`: native inflows below it are credited as
+    /// dust and otherwise ignored. 0 = no threshold.
+    pub min_xlm_deposit_minor: i64,
 }
 
 /// One journal row (`GET /admin/exchange-reserve/entries`).
@@ -2921,7 +2947,7 @@ mod tests {
     #[test]
     fn test_reserve_entry_kinds_match_ddl() {
         // Mirrors chk_conversion_reserve_entry_kind after
-        // 032_reserve_replenish_quote_refund.sql, in DDL order.
+        // 042_reserve_dust_and_gas.sql, in DDL order.
         assert_eq!(
             crate::constants::VALID_RESERVE_ENTRY_KINDS,
             &[
@@ -2954,9 +2980,27 @@ mod tests {
                 "fiat_written_off",
                 "refund_intent",
                 "refund_sent",
-                "refund_reversal"
+                "refund_reversal",
+                "dust_deposit"
             ]
         );
+        // ... and the DDL itself: 042 is the constraint's latest definition,
+        // so every kind the code may write must be in it, and nothing else.
+        let ddl = include_str!("../migrations/042_reserve_dust_and_gas.sql");
+        let check = &ddl[ddl.find("CHECK (kind IN (").expect("kind check")..];
+        let check = &check[..check.find("NOT VALID").expect("check end")];
+        let in_ddl: Vec<&str> = check.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(in_ddl, crate::constants::VALID_RESERVE_ENTRY_KINDS);
+        for k in crate::constants::VALID_RESERVE_ENTRY_KINDS {
+            assert!(
+                k.len() <= crate::constants::MAX_RESERVE_ENTRY_KIND_LEN,
+                "{}",
+                k
+            );
+        }
+        // Dust is written by the watcher only, and it is customer-side flow.
+        assert!(!crate::constants::RESERVE_ADMIN_ENTRY_KINDS.contains(&"dust_deposit"));
+        assert!(!crate::constants::RESERVE_INTERNAL_ENTRY_KINDS.contains(&"dust_deposit"));
         // Admin-writable kinds are a strict subset: order-linked lifecycle
         // kinds may only ever be written by the diversion/watcher flows.
         for k in crate::constants::RESERVE_ADMIN_ENTRY_KINDS {

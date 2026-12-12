@@ -208,6 +208,13 @@ pub struct ConversionReserve {
     pub watch_secs: u64,
     /// Price-lock window for reserved quotes (seconds).
     pub quote_ttl_secs: u64,
+    /// Smallest native inflow treated as a deposit (stroops); 0 = no
+    /// threshold. Anything below is dust: credited, never matched.
+    pub min_xlm_deposit_minor: i64,
+    /// Lumens always kept for fees and the minimum balance (stroops).
+    pub gas_min_minor: i64,
+    /// Lumens kept per ONE whole stablecoin unit held (stroops per unit).
+    pub gas_ratio_minor: i64,
 }
 
 /// A Stellar stablecoin the reserve tracks, pinned to ONE `(code, issuer)`.
@@ -306,6 +313,158 @@ impl ConversionReserve {
     pub fn is_asset_issuer(&self, address: &str) -> bool {
         self.stablecoins().any(|(_, _, i)| i == address)
     }
+
+    /// Is this native amount below the deposit threshold? Dust is credited
+    /// to the XLM bucket and otherwise ignored (see `record_dust`).
+    pub fn is_xlm_dust(&self, amount_minor: i64) -> bool {
+        self.min_xlm_deposit_minor > 0 && amount_minor < self.min_xlm_deposit_minor
+    }
+
+    /// The lumens the reserve must keep for a given stablecoin holding.
+    pub fn required_gas_minor(&self, stablecoin_total_minor: i64) -> i64 {
+        required_gas_minor(
+            stablecoin_total_minor,
+            self.gas_min_minor,
+            self.gas_ratio_minor,
+        )
+    }
+}
+
+// ── Lumen gas reserve ──────────────────────────────────────────────────
+//
+// Every stablecoin the reserve holds needs lumens behind it: each payout,
+// refund and trustline is paid for in XLM, and the account's own minimum
+// balance is XLM too. The requirement is the LARGER of a fixed minimum and a
+// fixed number of lumens per stablecoin unit held. It is a ratio the
+// operator sets, never a market price, so it cannot move or become
+// unknowable because a provider is down.
+//
+// What it gates: discretionary uses of the pool. While the XLM bucket's
+// `available` is below the requirement no new order or price lock is taken
+// (the request falls through to its provider, like every other reserve
+// miss), and a replenishment cycle may never sell lumens the requirement
+// covers. What it does NOT gate: orders already accepted, and refunds. Both
+// are money owed; holding them back would turn an operator's shortfall into
+// a customer's loss.
+
+/// `max(min, ceil(stablecoins * ratio / 10^7))`, exact in i128.
+///
+/// Ceiling, and saturating at `i64::MAX`: every rounding and every overflow
+/// lands on "keep more lumens", the direction that refuses work rather than
+/// running out of fees. A negative holding (impossible under the bucket
+/// CHECKs) counts as zero.
+pub(crate) fn required_gas_minor(
+    stablecoin_total_minor: i64,
+    min_minor: i64,
+    ratio_minor: i64,
+) -> i64 {
+    const UNIT: i128 = 10_000_000; // one whole unit at 7dp
+    let held = stablecoin_total_minor.max(0) as i128;
+    let ratio = ratio_minor.max(0) as i128;
+    let scaled = (held * ratio + (UNIT - 1)) / UNIT;
+    let scaled = i64::try_from(scaled).unwrap_or(i64::MAX);
+    scaled.max(min_minor.max(0))
+}
+
+/// The gas reserve as it stands: what is required, what is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GasStatus {
+    /// Ledger total (available + held) across the configured stablecoins.
+    pub stablecoin_total_minor: i64,
+    pub required_minor: i64,
+    /// The XLM bucket's `available`: held lumens are already committed to a
+    /// replenishment cycle and pay no fees.
+    pub xlm_available_minor: i64,
+}
+
+impl GasStatus {
+    pub fn shortfall_minor(&self) -> i64 {
+        self.required_minor
+            .saturating_sub(self.xlm_available_minor)
+            .max(0)
+    }
+
+    pub fn is_short(&self) -> bool {
+        self.shortfall_minor() > 0
+    }
+}
+
+/// One statement, so the two sides are read from the same snapshot. The
+/// sums are cast back to bigint (SUM over bigint is numeric); a total past
+/// i64 fails the cast, and every caller treats a failed read as "short".
+pub(crate) const RESERVE_GAS_STATUS_SQL: &str = "SELECT \
+       COALESCE(SUM(available + held) FILTER (WHERE currency = ANY($1)), 0)::bigint, \
+       COALESCE(SUM(available) FILTER (WHERE currency = $2), 0)::bigint \
+     FROM conversion_reserve";
+
+/// Read the gas reserve from the ledger.
+pub(crate) async fn gas_status<'e, E>(
+    executor: E,
+    reserve: &ConversionReserve,
+) -> Result<GasStatus, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    // Only CONFIGURED stablecoins count: an unconfigured USDT0 bucket is
+    // inert, and whatever sits in it cannot be paid out and needs no fee.
+    let stablecoins: Vec<String> = reserve
+        .stablecoins()
+        .map(|(bucket, _, _)| bucket.to_string())
+        .collect();
+    let (stablecoin_total_minor, xlm_available_minor): (i64, i64) =
+        sqlx::query_as(RESERVE_GAS_STATUS_SQL)
+            .bind(&stablecoins)
+            .bind(RESERVE_CURRENCY_XLM)
+            .fetch_one(executor)
+            .await?;
+    Ok(GasStatus {
+        stablecoin_total_minor,
+        required_minor: reserve.required_gas_minor(stablecoin_total_minor),
+        xlm_available_minor,
+    })
+}
+
+/// May the reserve take new work? Fails CLOSED: a status that cannot be read
+/// is treated as a shortfall, and the request goes to its provider.
+pub(crate) async fn gas_gate_open(pool: &PgPool, reserve: &ConversionReserve) -> bool {
+    match gas_status(pool, reserve).await {
+        Ok(status) if !status.is_short() => true,
+        Ok(status) => {
+            warn!(
+                "conversion reserve gas short: xlm_available={} required={} — not diverting",
+                status.xlm_available_minor, status.required_minor
+            );
+            false
+        }
+        Err(e) => {
+            error!(
+                "conversion reserve gas status unreadable: {} — not diverting",
+                e
+            );
+            false
+        }
+    }
+}
+
+/// Parse one decimal-XLM reserve setting into stroops, bounded. Pure, so the
+/// rules are unit-tested; an unusable value is a startup error, never a
+/// silent default on a money path.
+pub(crate) fn parse_xlm_setting(name: &str, raw: &str, max_minor: i64) -> Result<i64, String> {
+    let minor = parse_decimal_to_minor(raw.trim(), RESERVE_SCALE_STELLAR).ok_or_else(|| {
+        format!(
+            "{} '{}' is not a decimal XLM amount (digits, at most 7 decimal places)",
+            name, raw
+        )
+    })?;
+    if minor > max_minor {
+        return Err(format!(
+            "{} '{}' exceeds the ceiling of {} XLM",
+            name,
+            raw,
+            minor_to_decimal_string(max_minor, RESERVE_SCALE_STELLAR)
+        ));
+    }
+    Ok(minor)
 }
 
 /// Validate the optional USDT0 configuration into a pinned asset.
@@ -605,6 +764,22 @@ pub async fn init_conversion_reserve(
     }
     let quote_ttl_secs = quote_ttl;
 
+    let min_xlm_deposit_minor = parse_xlm_setting(
+        "RESERVE_MIN_XLM_DEPOSIT",
+        &config.reserve_min_xlm_deposit,
+        crate::constants::RESERVE_MIN_XLM_DEPOSIT_MAX_MINOR,
+    )?;
+    let gas_min_minor = parse_xlm_setting(
+        "RESERVE_GAS_MIN_XLM",
+        &config.reserve_gas_min_xlm,
+        crate::constants::RESERVE_GAS_MIN_XLM_MAX_MINOR,
+    )?;
+    let gas_ratio_minor = parse_xlm_setting(
+        "RESERVE_GAS_XLM_PER_STABLECOIN",
+        &config.reserve_gas_xlm_per_stablecoin,
+        crate::constants::RESERVE_GAS_RATIO_MAX_MINOR,
+    )?;
+
     let reserve = ConversionReserve {
         reserve_account_id: account_id,
         stellar_address,
@@ -617,6 +792,9 @@ pub async fn init_conversion_reserve(
             .clamp(RESERVE_DEPOSIT_TTL_MIN_SECS, RESERVE_DEPOSIT_TTL_MAX_SECS),
         watch_secs: config.reserve_watch_secs.max(5),
         quote_ttl_secs,
+        min_xlm_deposit_minor,
+        gas_min_minor,
+        gas_ratio_minor,
     };
 
     // Trustline audit for every configured stablecoin. Deliberately not
@@ -1019,6 +1197,14 @@ pub(crate) async fn try_lock_quote(
         Some(v) if v > 0 => v,
         _ => return Ok(None),
     };
+    // The same two refusals order creation makes (see try_divert_order): a
+    // lock the order path would refuse could never be consumed.
+    if pay_in_is_dust(ctx.reserve, shape, amount_from_minor) {
+        return Ok(None);
+    }
+    if !gas_gate_open(ctx.pool, ctx.reserve).await {
+        return Ok(None);
+    }
 
     let (hold_currency, hold_minor, pricing) = match shape {
         DivertShape::AutoSwap => {
@@ -1155,6 +1341,21 @@ pub async fn try_divert_order(
             }
         };
 
+    // An auto-swap pays in native XLM. One below the deposit threshold would
+    // be credited as dust when it arrived and never matched, so the reserve
+    // must not accept the order in the first place.
+    if pay_in_is_dust(ctx.reserve, shape, amount_from_minor) {
+        ctx.metrics.record_reserve_fallback("below_min_deposit");
+        return Ok(None);
+    }
+    // No new work while the lumens behind the stablecoins are short: every
+    // payout this order leads to is paid for in XLM. Checked before pricing,
+    // so a short reserve does not spend the provider's request budget.
+    if !gas_gate_open(ctx.pool, ctx.reserve).await {
+        ctx.metrics.record_reserve_fallback("gas_short");
+        return Ok(None);
+    }
+
     // Shape-specific pricing, threshold check, and hold target.
     let (hold_currency, hold_minor, amount_to_string, pricing) = match shape {
         DivertShape::AutoSwap => {
@@ -1281,6 +1482,17 @@ pub async fn try_divert_order(
         ),
         order: Some(detail),
     }))
+}
+
+/// Would this order's pay-in be ignored as dust when it arrived? Only an
+/// auto-swap pays in native XLM; a disburse order pays in a stablecoin, which
+/// the lumen threshold does not cover.
+pub(crate) fn pay_in_is_dust(
+    reserve: &ConversionReserve,
+    shape: DivertShape,
+    amount_from_minor: i64,
+) -> bool {
+    matches!(shape, DivertShape::AutoSwap) && reserve.is_xlm_dust(amount_from_minor)
 }
 
 enum CreationOutcome {
@@ -1767,7 +1979,128 @@ mod tests {
             deposit_ttl_secs: 1800,
             watch_secs: 30,
             quote_ttl_secs: 300,
+            min_xlm_deposit_minor: 1_000_000, // 0.1 XLM
+            gas_min_minor: 50_000_000,        // 5 XLM
+            gas_ratio_minor: 200_000,         // 0.02 XLM per stablecoin unit
         }
+    }
+
+    #[test]
+    fn gas_requirement_is_the_larger_of_minimum_and_ratio() {
+        let r = test_reserve(true);
+        // Nothing held: the minimum alone.
+        assert_eq!(r.required_gas_minor(0), 50_000_000);
+        // 100 units held at 0.02 XLM each = 2 XLM: still under the minimum.
+        assert_eq!(r.required_gas_minor(1_000_000_000), 50_000_000);
+        // 250 units = exactly the minimum; one stroop of stablecoin more
+        // tips the ratio over it, rounded UP.
+        assert_eq!(r.required_gas_minor(2_500_000_000), 50_000_000);
+        assert_eq!(r.required_gas_minor(2_500_000_001), 50_000_001);
+        // 10,000 units = 200 XLM: the ratio binds.
+        assert_eq!(r.required_gas_minor(100_000_000_000), 2_000_000_000);
+    }
+
+    #[test]
+    fn gas_requirement_rounds_and_overflows_toward_keeping_more() {
+        // Ceiling: any fraction of a stroop is a whole stroop kept.
+        assert_eq!(required_gas_minor(1, 0, 1), 1);
+        assert_eq!(required_gas_minor(10_000_000, 0, 1), 1);
+        assert_eq!(required_gas_minor(10_000_001, 0, 1), 2);
+        // Ratio off: only the minimum.
+        assert_eq!(required_gas_minor(i64::MAX, 7, 0), 7);
+        // An unrepresentable product saturates; it never wraps to "nothing".
+        assert_eq!(required_gas_minor(i64::MAX, 0, i64::MAX), i64::MAX);
+        // Impossible negatives count as zero rather than lowering the bar.
+        assert_eq!(required_gas_minor(-5, 3, 1_000_000), 3);
+        assert_eq!(required_gas_minor(100, -3, -1), 0);
+    }
+
+    #[test]
+    fn gas_status_reports_the_shortfall() {
+        let short = GasStatus {
+            stablecoin_total_minor: 0,
+            required_minor: 50_000_000,
+            xlm_available_minor: 49_999_999,
+        };
+        assert!(short.is_short());
+        assert_eq!(short.shortfall_minor(), 1);
+
+        // Exactly at the requirement is enough, and nothing is spare.
+        let exact = GasStatus {
+            xlm_available_minor: 50_000_000,
+            ..short
+        };
+        assert!(!exact.is_short());
+
+        let flush = GasStatus {
+            xlm_available_minor: 80_000_000,
+            ..short
+        };
+        assert!(!flush.is_short());
+        assert_eq!(flush.shortfall_minor(), 0);
+    }
+
+    #[test]
+    fn gas_status_sql_counts_total_stablecoins_and_available_lumens() {
+        // Stablecoins: held funds still sit in the account and still need
+        // fees to leave it. Lumens: held ones are committed to a cycle.
+        assert!(RESERVE_GAS_STATUS_SQL
+            .contains("SUM(available + held) FILTER (WHERE currency = ANY($1))"));
+        assert!(RESERVE_GAS_STATUS_SQL.contains("SUM(available) FILTER (WHERE currency = $2)"));
+        assert_eq!(RESERVE_GAS_STATUS_SQL.matches("::bigint").count(), 2);
+    }
+
+    #[test]
+    fn xlm_settings_parse_to_stroops_and_fail_closed() {
+        assert_eq!(parse_xlm_setting("X", "0.1", 100_000_000), Ok(1_000_000));
+        assert_eq!(parse_xlm_setting("X", " 5 ", 100_000_000), Ok(50_000_000));
+        assert_eq!(parse_xlm_setting("X", "0", 100_000_000), Ok(0));
+        assert_eq!(parse_xlm_setting("X", "10", 100_000_000), Ok(100_000_000));
+        for bad in ["", "-1", "1e3", "0.00000001", "abc", "1,5", "10.0000001"] {
+            assert!(parse_xlm_setting("X", bad, 100_000_000).is_err(), "{}", bad);
+        }
+        // The shipped defaults are themselves valid.
+        for (raw, max) in [
+            (
+                crate::constants::DEFAULT_RESERVE_MIN_XLM_DEPOSIT,
+                crate::constants::RESERVE_MIN_XLM_DEPOSIT_MAX_MINOR,
+            ),
+            (
+                crate::constants::DEFAULT_RESERVE_GAS_MIN_XLM,
+                crate::constants::RESERVE_GAS_MIN_XLM_MAX_MINOR,
+            ),
+            (
+                crate::constants::DEFAULT_RESERVE_GAS_XLM_PER_STABLECOIN,
+                crate::constants::RESERVE_GAS_RATIO_MAX_MINOR,
+            ),
+        ] {
+            assert!(parse_xlm_setting("default", raw, max).is_ok(), "{}", raw);
+        }
+        // The default deposit threshold is the existing refund dust floor.
+        assert_eq!(
+            parse_xlm_setting(
+                "default",
+                crate::constants::DEFAULT_RESERVE_MIN_XLM_DEPOSIT,
+                i64::MAX
+            ),
+            Ok(crate::constants::RESERVE_REFUND_MIN_MINOR)
+        );
+    }
+
+    #[test]
+    fn only_an_auto_swap_pay_in_can_be_dust() {
+        let r = test_reserve(false);
+        assert!(pay_in_is_dust(&r, DivertShape::AutoSwap, 999_999));
+        assert!(!pay_in_is_dust(&r, DivertShape::AutoSwap, 1_000_000));
+        // A disburse pay-in is a stablecoin: the lumen threshold is not its.
+        assert!(!pay_in_is_dust(&r, DivertShape::Disburse, 1));
+        // Threshold off: nothing is dust.
+        let off = ConversionReserve {
+            min_xlm_deposit_minor: 0,
+            ..test_reserve(false)
+        };
+        assert!(!off.is_xlm_dust(1));
+        assert!(!pay_in_is_dust(&off, DivertShape::AutoSwap, 1));
     }
 
     #[test]

@@ -76,7 +76,7 @@
         if (state.replenishment) renderReplenishment();
     }
     var PER_PAGE = 10;
-    // Mirrors chk_conversion_reserve_entry_kind (migrations 031 + 032). A
+    // Mirrors chk_conversion_reserve_entry_kind (migrations 031, 032, 042). A
     // kind missing here silently disappears from the ledger filter.
     var ENTRY_KINDS = ['hold', 'hold_release', 'deposit', 'unmatched_deposit',
         'payout_attempt', 'fulfillment', 'disbursement', 'topup', 'withdrawal',
@@ -86,7 +86,8 @@
         'replenish_credit', 'replenish_refund', 'replenish_release',
         'offramp_hold', 'offramp_attempt', 'offramp_sent', 'offramp_refund',
         'fiat_in_transit', 'fiat_confirmed', 'fiat_written_off',
-        'refund_intent', 'refund_sent', 'refund_reversal'];
+        'refund_intent', 'refund_sent', 'refund_reversal',
+        'dust_deposit'];
     var ADMIN_KINDS = ['topup', 'withdrawal', 'adjustment', 'held_adjustment'];
 
     /* ---- status: buckets + policies -------------------------------------- */
@@ -183,6 +184,24 @@
         html += '</div>';
         if (res.stellar_address) {
             html += '<p class="text-muted">Pay-in address: <span class="mono">' + escapeHtml(res.stellar_address) + '</span></p>';
+        }
+        // Lumen gas reserve (042): what the stablecoin holdings require in
+        // XLM, and whether the reserve is taking new orders. All amounts are
+        // stroops (7 decimal places).
+        var gas = res.gas;
+        if (gas) {
+            html += '<p class="text-muted">Lumen gas reserve: <span class="mono">' +
+                escapeHtml(ReserveMath.display(gas.xlm_available_minor, 7)) + '</span> XLM available of <span class="mono">' +
+                escapeHtml(ReserveMath.display(gas.required_minor, 7)) + '</span> required ' +
+                (gas.short
+                    ? '<span class="badge error">short by ' + escapeHtml(ReserveMath.display(gas.shortfall_minor, 7)) + ' XLM: no new orders</span>'
+                    : '<span class="badge ok">covered</span>') +
+                '. Required is the larger of ' + escapeHtml(ReserveMath.display(gas.min_minor, 7)) + ' XLM and ' +
+                escapeHtml(ReserveMath.display(gas.xlm_per_stablecoin_minor, 7)) + ' XLM per stablecoin unit held.' +
+                (gas.min_xlm_deposit_minor > 0
+                    ? ' Lumen inflows under ' + escapeHtml(ReserveMath.display(gas.min_xlm_deposit_minor, 7)) + ' XLM are credited as dust and not queued.'
+                    : '') +
+                '</p>';
         }
         var container = document.getElementById('reserve-buckets');
         container.innerHTML = html;

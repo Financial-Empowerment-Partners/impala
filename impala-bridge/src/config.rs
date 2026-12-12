@@ -298,6 +298,15 @@ pub struct Config {
     /// customer while it waits, so it is pure optionality against the pool.
     /// [300]
     pub reserve_quote_ttl_secs: u64,
+    /// Smallest native inflow the reserve treats as a deposit (decimal XLM);
+    /// smaller ones are credited as dust and otherwise ignored. Validated at
+    /// reserve startup, where garbage is a hard error. [0.1]
+    pub reserve_min_xlm_deposit: String,
+    /// Lumens always kept for fees and the minimum balance (decimal XLM). [5]
+    pub reserve_gas_min_xlm: String,
+    /// Lumens kept per whole unit of stablecoin held (decimal XLM); the gas
+    /// reserve is the larger of this product and the minimum. [0]
+    pub reserve_gas_xlm_per_stablecoin: String,
     /// UTC hour (0..=23) after which the daily reconciliation snapshot is
     /// due (`RECONCILIATION_SNAPSHOT_UTC_HOUR`). [0]
     pub reconciliation_snapshot_utc_hour: u32,
@@ -661,6 +670,12 @@ impl std::fmt::Debug for Config {
                 &self.reconciliation_deadline_secs,
             )
             .field("reserve_quote_ttl_secs", &self.reserve_quote_ttl_secs)
+            .field("reserve_min_xlm_deposit", &self.reserve_min_xlm_deposit)
+            .field("reserve_gas_min_xlm", &self.reserve_gas_min_xlm)
+            .field(
+                "reserve_gas_xlm_per_stablecoin",
+                &self.reserve_gas_xlm_per_stablecoin,
+            )
             .field("sep10", &self.sep10)
             // Presence only — never the value.
             .field("twilio_sid", &secret_state(&self.twilio_sid))
@@ -1218,6 +1233,33 @@ pub fn load_config() -> Config {
         .unwrap_or(DEFAULT_RESERVE_QUOTE_TTL_SECS)
         .clamp(RESERVE_QUOTE_TTL_MIN_SECS, RESERVE_QUOTE_TTL_MAX_SECS);
 
+    // Kept as text: these are money amounts, parsed to minor units (and
+    // refused when malformed or out of range) where the reserve starts.
+    let reserve_setting = |env_name: &str, file_name: &str, default: &str| {
+        env::var(env_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| from_file(file_name).map(|v| v.trim().to_string()))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    };
+    let reserve_min_xlm_deposit = reserve_setting(
+        "RESERVE_MIN_XLM_DEPOSIT",
+        "reserve_min_xlm_deposit",
+        crate::constants::DEFAULT_RESERVE_MIN_XLM_DEPOSIT,
+    );
+    let reserve_gas_min_xlm = reserve_setting(
+        "RESERVE_GAS_MIN_XLM",
+        "reserve_gas_min_xlm",
+        crate::constants::DEFAULT_RESERVE_GAS_MIN_XLM,
+    );
+    let reserve_gas_xlm_per_stablecoin = reserve_setting(
+        "RESERVE_GAS_XLM_PER_STABLECOIN",
+        "reserve_gas_xlm_per_stablecoin",
+        crate::constants::DEFAULT_RESERVE_GAS_XLM_PER_STABLECOIN,
+    );
+
     let reconciliation_snapshot_utc_hour = env::var("RECONCILIATION_SNAPSHOT_UTC_HOUR")
         .ok()
         .filter(|v| !v.is_empty())
@@ -1340,6 +1382,9 @@ pub fn load_config() -> Config {
         reserve_deposit_ttl_secs,
         reserve_watch_secs,
         reserve_quote_ttl_secs,
+        reserve_min_xlm_deposit,
+        reserve_gas_min_xlm,
+        reserve_gas_xlm_per_stablecoin,
         reconciliation_snapshot_utc_hour,
         reconciliation_max_accounts,
         reconciliation_deadline_secs,
@@ -1427,6 +1472,10 @@ pub(crate) fn test_config() -> Config {
         reserve_deposit_ttl_secs: DEFAULT_RESERVE_DEPOSIT_TTL_SECS,
         reserve_watch_secs: DEFAULT_RESERVE_WATCH_SECS,
         reserve_quote_ttl_secs: DEFAULT_RESERVE_QUOTE_TTL_SECS,
+        reserve_min_xlm_deposit: crate::constants::DEFAULT_RESERVE_MIN_XLM_DEPOSIT.to_string(),
+        reserve_gas_min_xlm: crate::constants::DEFAULT_RESERVE_GAS_MIN_XLM.to_string(),
+        reserve_gas_xlm_per_stablecoin: crate::constants::DEFAULT_RESERVE_GAS_XLM_PER_STABLECOIN
+            .to_string(),
         reconciliation_snapshot_utc_hour:
             crate::constants::DEFAULT_RECONCILIATION_SNAPSHOT_UTC_HOUR,
         reconciliation_max_accounts: crate::constants::DEFAULT_RECONCILIATION_MAX_ACCOUNTS,

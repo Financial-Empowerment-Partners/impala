@@ -128,6 +128,10 @@ pub(crate) struct CycleSnapshot {
     pub onchain_spend_minor: Option<i64>,
     /// A customer payout may still be in flight.
     pub payout_in_flight: bool,
+    /// The lumen gas reserve, read when the cycle SPENDS lumens; `None` for
+    /// a cycle that spends something else. Lumens it requires are never the
+    /// treasury's to sell.
+    pub gas: Option<crate::exchange::reserve::GasStatus>,
 }
 
 /// May a cycle start at all? Every guard, in order, first failure wins.
@@ -181,16 +185,43 @@ pub(crate) fn guards_allow_cycle(
 
 /// The most that may be spent this cycle, before pricing.
 pub(crate) fn spend_ceiling(policy: &ReplenishPolicy, snap: &CycleSnapshot) -> i64 {
+    // The floor is the larger of the policy's own float and the gas
+    // reserve: the two protect the same lumens, so they do not add up.
+    let floor = policy
+        .min_float_minor
+        .max(snap.gas.map_or(0, |g| g.required_minor));
     let spendable = snap
         .spend_available_minor
         .min(snap.onchain_spend_minor.unwrap_or(0))
-        .saturating_sub(policy.min_float_minor)
+        .saturating_sub(floor)
         .max(0);
     let daily_left = policy
         .daily_spend_cap_minor
         .saturating_sub(snap.spent_24h_minor)
         .max(0);
     policy.max_spend_minor.min(spendable).min(daily_left)
+}
+
+/// Would this sale still leave the gas reserve whole once it settles?
+///
+/// [`spend_ceiling`] keeps the sale above today's requirement, but the sale
+/// BUYS a stablecoin, and the requirement grows with what is held. Checked
+/// against the holding as it will be after the quoted amount arrives, so a
+/// cycle can never be the thing that puts the reserve short.
+pub(crate) fn sale_keeps_gas_reserve(
+    reserve: &ConversionReserve,
+    snap: &CycleSnapshot,
+    spend_minor: i64,
+    quoted_recv_minor: i64,
+) -> bool {
+    let Some(gas) = snap.gas else {
+        return true; // not a lumen sale
+    };
+    let required_after = reserve.required_gas_minor(
+        gas.stablecoin_total_minor
+            .saturating_add(quoted_recv_minor.max(0)),
+    );
+    gas.xlm_available_minor.saturating_sub(spend_minor) >= required_after
 }
 
 /// Size an XLM sell from a USDC need, using a reference quote.
@@ -558,8 +589,8 @@ pub(crate) fn classify_cycle_arrival(
 
 use crate::error::AppError;
 use crate::exchange::reserve::{
-    journal_insert, minor_to_decimal_string, parse_decimal_to_minor, JournalEntry,
-    RESERVE_BUCKET_APPLY_SQL, RESERVE_TREASURY_HOLD_SQL,
+    journal_insert, minor_to_decimal_string, parse_decimal_to_minor, ConversionReserve,
+    JournalEntry, RESERVE_BUCKET_APPLY_SQL, RESERVE_TREASURY_HOLD_SQL,
 };
 use crate::exchange::reserve_watch::{
     classify_submit, record_intent_hash, IntentKey, ReserveWatchDeps, SubmitOutcome,
@@ -787,6 +818,11 @@ pub(crate) async fn maybe_start_cycle(
             }
         };
 
+    if !sale_keeps_gas_reserve(&deps.reserve, &snap, spend_minor, quoted_recv_minor) {
+        record_skip(&deps.metrics, kind, &SkipReason::FloatGuard);
+        return Ok(None);
+    }
+
     // Plan + claim in one transaction: the treasury hold and the cycle row
     // commit together, so a cycle can never exist without its funds
     // committed, nor funds be committed without a cycle to account for them.
@@ -962,6 +998,18 @@ async fn gather_snapshot(
     .await
     .map_err(db_err("payout in flight"))?;
 
+    // Only a lumen sale can eat into the gas reserve. A failed read is an
+    // error, which skips the cycle: never sell lumens blind.
+    let gas = if spend_currency == crate::constants::RESERVE_CURRENCY_XLM {
+        Some(
+            crate::exchange::reserve::gas_status(&deps.pool, &deps.reserve)
+                .await
+                .map_err(db_err("gas status"))?,
+        )
+    } else {
+        None
+    };
+
     Ok(CycleSnapshot {
         in_flight,
         since_last_cycle_secs,
@@ -970,6 +1018,7 @@ async fn gather_snapshot(
         spend_available_minor,
         onchain_spend_minor,
         payout_in_flight,
+        gas,
     })
 }
 
@@ -1594,7 +1643,77 @@ mod tests {
             spend_available_minor: 10_000_000_000,
             onchain_spend_minor: Some(10_000_000_000),
             payout_in_flight: false,
+            gas: None,
         }
+    }
+
+    fn gas_reserve() -> ConversionReserve {
+        ConversionReserve {
+            reserve_account_id: "svc-reserve".to_string(),
+            stellar_address: "GRESERVE".to_string(),
+            usdc_code: "USDC".to_string(),
+            usdc_issuer: "GISSUER".to_string(),
+            usdt0: None,
+            usdt0_tickers: vec![],
+            deposit_ttl_secs: 1800,
+            watch_secs: 30,
+            quote_ttl_secs: 300,
+            min_xlm_deposit_minor: 0,
+            gas_min_minor: 50_000_000,  // 5 XLM
+            gas_ratio_minor: 1_000_000, // 0.1 XLM per stablecoin unit
+        }
+    }
+
+    #[test]
+    fn the_gas_reserve_is_never_the_treasurys_to_sell() {
+        let p = policy();
+        let mut s = snapshot();
+        s.spend_available_minor = 400_000_000; // 40 XLM
+        s.onchain_spend_minor = Some(400_000_000);
+        // Without a gas reserve the policy float (10 XLM) is the floor.
+        assert_eq!(spend_ceiling(&p, &s), 300_000_000);
+        // A requirement above the float replaces it — the larger, not both.
+        s.gas = Some(crate::exchange::reserve::GasStatus {
+            stablecoin_total_minor: 0,
+            required_minor: 250_000_000,
+            xlm_available_minor: 400_000_000,
+        });
+        assert_eq!(spend_ceiling(&p, &s), 150_000_000);
+        // A requirement below the float changes nothing.
+        s.gas = Some(crate::exchange::reserve::GasStatus {
+            stablecoin_total_minor: 0,
+            required_minor: 50_000_000,
+            xlm_available_minor: 400_000_000,
+        });
+        assert_eq!(spend_ceiling(&p, &s), 300_000_000);
+        // Short already: nothing may be sold.
+        s.gas = Some(crate::exchange::reserve::GasStatus {
+            stablecoin_total_minor: 0,
+            required_minor: 500_000_000,
+            xlm_available_minor: 400_000_000,
+        });
+        assert_eq!(spend_ceiling(&p, &s), 0);
+    }
+
+    #[test]
+    fn a_sale_may_not_buy_its_way_into_a_shortfall() {
+        let r = gas_reserve();
+        let mut s = snapshot();
+        // 40 XLM available, 100 stablecoin units held: requirement 10 XLM.
+        s.gas = Some(crate::exchange::reserve::GasStatus {
+            stablecoin_total_minor: 1_000_000_000,
+            required_minor: r.required_gas_minor(1_000_000_000),
+            xlm_available_minor: 400_000_000,
+        });
+        // Sell 20 XLM for 100 units: 200 units need 20 XLM, 20 XLM remain.
+        assert!(sale_keeps_gas_reserve(&r, &s, 200_000_000, 1_000_000_000));
+        // One stroop more sold, or one stablecoin stroop more bought, and
+        // the reserve would end up short.
+        assert!(!sale_keeps_gas_reserve(&r, &s, 200_000_001, 1_000_000_000));
+        assert!(!sale_keeps_gas_reserve(&r, &s, 200_000_000, 1_000_000_010));
+        // A cycle that does not sell lumens is not this guard's business.
+        s.gas = None;
+        assert!(sale_keeps_gas_reserve(&r, &s, i64::MAX, i64::MAX));
     }
 
     #[test]

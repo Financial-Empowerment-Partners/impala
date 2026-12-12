@@ -618,7 +618,82 @@ async fn tick_inner(deps: &ReserveWatchDeps) -> Result<(), AppError> {
         crate::exchange::replenish::drive_replenishment(deps).await;
     }
     crate::exchange::replenish::freeze_stale_cycles(deps).await;
+    // Last, so it sees this tick's deposits, refunds and cycles. Ledger-only,
+    // so it runs whatever the chain view was.
+    watch_gas_reserve(deps).await;
     deposits_drained.map(|_| ())
+}
+
+/// Latch the gas reserve's state: NULL = whole, a timestamp = short since.
+/// The guard on the current value makes each crossing update exactly one
+/// row once, whichever worker gets there first.
+pub(crate) const GAS_SHORT_LATCH_SQL: &str = "UPDATE conversion_reserve_state \
+     SET gas_short_since = CURRENT_TIMESTAMP WHERE id AND gas_short_since IS NULL";
+pub(crate) const GAS_RESTORED_LATCH_SQL: &str = "UPDATE conversion_reserve_state \
+     SET gas_short_since = NULL WHERE id AND gas_short_since IS NOT NULL";
+
+/// Raise `reserve.gas_short` when the lumens behind the stablecoins fall
+/// below the requirement, and `reserve.gas_restored` when they are back:
+/// one event per crossing, in the transaction that flips the latch.
+///
+/// Alerting only. The order gate (`gas_gate_open`) and the replenishment
+/// floor read the buckets themselves, so a failure here is logged and costs
+/// an alert, never a decision.
+async fn watch_gas_reserve(deps: &ReserveWatchDeps) {
+    let outcome = async {
+        let status = crate::exchange::reserve::gas_status(&deps.pool, &deps.reserve)
+            .await
+            .map_err(db_err("gas status"))?;
+        let short = status.is_short();
+        let mut tx = deps.pool.begin().await.map_err(db_err("gas begin"))?;
+        let flipped = sqlx::query(if short {
+            GAS_SHORT_LATCH_SQL
+        } else {
+            GAS_RESTORED_LATCH_SQL
+        })
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err("gas latch"))?
+        .rows_affected()
+            == 1;
+        if !flipped {
+            return Ok::<_, AppError>(None);
+        }
+        let account_id = deps.reserve.reserve_account_id.clone();
+        let event = if short {
+            AccountEvent::ReserveGasShort {
+                account_id,
+                required_minor: status.required_minor,
+                xlm_available_minor: status.xlm_available_minor,
+                shortfall_minor: status.shortfall_minor(),
+            }
+        } else {
+            AccountEvent::ReserveGasRestored {
+                account_id,
+                required_minor: status.required_minor,
+                xlm_available_minor: status.xlm_available_minor,
+            }
+        };
+        crate::events::emit_event(&mut tx, &event).await?;
+        tx.commit().await.map_err(db_err("gas commit"))?;
+        Ok(Some(status))
+    }
+    .await;
+    match outcome {
+        Ok(Some(status)) if status.is_short() => warn!(
+            "conversion reserve gas SHORT: xlm_available={} required={} shortfall={} — \
+             no new reserve orders until lumens are added",
+            status.xlm_available_minor,
+            status.required_minor,
+            status.shortfall_minor()
+        ),
+        Ok(Some(status)) => info!(
+            "conversion reserve gas restored: xlm_available={} required={}",
+            status.xlm_available_minor, status.required_minor
+        ),
+        Ok(None) => {}
+        Err(e) => error!("reserve watcher: gas reserve check failed: {:?}", e),
+    }
 }
 
 /// Release capacity held by price locks that were never used.
@@ -869,6 +944,10 @@ struct MatchOrderRow {
 enum DepositAction {
     /// Not addressed to the reserve (outgoing/foreign) — ignore silently.
     Ignore,
+    /// A native inflow below the deposit threshold. Credited to the XLM
+    /// bucket and nothing else: it matches no order whatever memo it
+    /// carries, and it earns no queue row, event or refund.
+    Dust { amount_minor: i64 },
     /// Credit the order and start fulfillment/disbursement.
     Match {
         currency: &'static str,
@@ -915,6 +994,22 @@ fn payout_currency_of(order: &PayoutOrderRow) -> &'static str {
     crate::exchange::reserve::payout_bucket_for_hold_currency(order.hold_currency.as_deref())
 }
 
+/// The amount of an inbound NATIVE payment below the deposit threshold, if
+/// this is one. Decided on the payment alone — before any memo is looked
+/// at — so a harvested order or cycle reference cannot lift dust out of it.
+/// Stablecoins are never dust here: the threshold is in lumens, and a
+/// stablecoin inflow needs a trustline the sender had to hold.
+fn dust_amount(p: &HorizonPayment, reserve: &ConversionReserve) -> Option<i64> {
+    if p.to != reserve.stellar_address {
+        return None;
+    }
+    if payment_currency(p, reserve) != Some(RESERVE_CURRENCY_XLM) {
+        return None;
+    }
+    parse_decimal_to_minor(&p.amount, RESERVE_SCALE_STELLAR)
+        .filter(|amount| *amount > 0 && reserve.is_xlm_dust(*amount))
+}
+
 fn classify_deposit(
     p: &HorizonPayment,
     reserve: &ConversionReserve,
@@ -922,6 +1017,9 @@ fn classify_deposit(
 ) -> DepositAction {
     if p.to != reserve.stellar_address {
         return DepositAction::Ignore;
+    }
+    if let Some(amount_minor) = dust_amount(p, reserve) {
+        return DepositAction::Dust { amount_minor };
     }
     let currency = payment_currency(p, reserve);
     let amount_minor = parse_decimal_to_minor(&p.amount, RESERVE_SCALE_STELLAR);
@@ -993,6 +1091,12 @@ async fn process_payment(
     .map_err(db_err("seen check"))?;
     if seen {
         return Ok(());
+    }
+
+    // Dust is settled here, before any memo lookup: it may not credit a
+    // replenishment cycle or touch an order, whatever reference it carries.
+    if let Some(amount_minor) = dust_amount(p, &deps.reserve) {
+        return record_dust(deps, p, amount_minor).await;
     }
 
     // A replenishment cycle's payout and refund both carry its cycle ref, so
@@ -1072,6 +1176,9 @@ async fn process_payment(
 
     match classify_deposit(p, &deps.reserve, order.as_ref()) {
         DepositAction::Ignore => Ok(()),
+        // Unreachable in practice (dust returned above); kept so the two
+        // decisions can never disagree about what happens to it.
+        DepositAction::Dust { amount_minor } => record_dust(deps, p, amount_minor).await,
         DepositAction::Match {
             currency,
             amount_minor,
@@ -1361,6 +1468,67 @@ async fn record_unmatched(
     warn!(
         "reserve unmatched deposit: reason={} tx={} amount={} asset={:?} memo={:?}",
         reason, p.tx_hash, p.amount, p.asset_code, p.memo_text
+    );
+    Ok(())
+}
+
+/// Book a sub-threshold native inflow: one bucket credit and one
+/// `dust_deposit` journal line, in one transaction, and nothing else.
+///
+/// The credit is what keeps ledger == chain: the lumens did arrive, and an
+/// uncredited flood would show up as unexplained on-chain surplus. What dust
+/// does NOT get is everything that costs an operator attention or lets a
+/// stranger write to the bridge's queues: no unmatched row, no feed event
+/// (not even a summary), no refund obligation, no order or cycle match.
+/// The journal line's `paging_token` is the idempotency anchor, exactly as
+/// for every other credited payment.
+async fn record_dust(
+    deps: &ReserveWatchDeps,
+    p: &HorizonPayment,
+    amount_minor: i64,
+) -> Result<(), AppError> {
+    let mut tx = deps.pool.begin().await.map_err(db_err("dust begin"))?;
+    let bucket: Option<(i64, i64, i64)> = sqlx::query_as(RESERVE_BUCKET_APPLY_SQL)
+        .bind(RESERVE_CURRENCY_XLM)
+        .bind(amount_minor)
+        .bind(0i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err("dust credit"))?;
+    let Some((balance_after, held_after, _)) = bucket else {
+        // The XLM bucket is seeded by 031. Without it the lumens cannot be
+        // booked; fail the page so the cursor stays put and it is retried.
+        error!("reserve dust: no XLM bucket to credit (tx={})", p.tx_hash);
+        return Err(AppError::InternalError("Database error".to_string()));
+    };
+    let entry = journal_insert(JournalEntry {
+        currency: RESERVE_CURRENCY_XLM.to_string(),
+        kind: "dust_deposit".to_string(),
+        delta: amount_minor,
+        balance_after,
+        held_after,
+        stellar_tx_hash: Some(p.tx_hash.clone()),
+        paging_token: Some(p.paging_token.clone()),
+        sender_address: p.from.clone(),
+        sender_muxed: p.from_muxed.clone(),
+        ..Default::default()
+    })
+    .execute(&mut *tx)
+    .await;
+    match entry {
+        Ok(_) => {}
+        // Already credited under this paging_token: dropping `tx` rolls the
+        // bucket credit back, so a replay is a no-op.
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+            return Ok(());
+        }
+        Err(e) => return Err(db_err("dust entry")(e)),
+    }
+    tx.commit().await.map_err(db_err("dust commit"))?;
+    deps.metrics.reserve_dust_deposits.add(1, &[]);
+    debug!(
+        "reserve dust deposit credited: tx={} amount={}",
+        p.tx_hash, p.amount
     );
     Ok(())
 }
@@ -2591,7 +2759,99 @@ mod tests {
             deposit_ttl_secs: 1800,
             watch_secs: 30,
             quote_ttl_secs: 300,
+            min_xlm_deposit_minor: 1_000_000, // 0.1 XLM
+            gas_min_minor: 50_000_000,
+            gas_ratio_minor: 0,
         }
+    }
+
+    #[test]
+    fn native_inflows_below_the_threshold_are_dust_whatever_they_carry() {
+        let r = reserve();
+        // Just under 0.1 XLM, no order: dust, not an unmatched deposit.
+        let p = xlm_payment("GRESERVE", "0.0999999");
+        assert_eq!(
+            classify_deposit(&p, &r, None),
+            DepositAction::Dust {
+                amount_minor: 999_999
+            }
+        );
+        // The address-poisoning shape: 0.0001 XLM from a lookalike sender.
+        let p = xlm_payment("GRESERVE", "0.0001000");
+        assert_eq!(
+            classify_deposit(&p, &r, None),
+            DepositAction::Dust {
+                amount_minor: 1_000
+            }
+        );
+        // A real order's memo does not lift dust out of dust: it is neither
+        // matched nor recorded as an underpayment (which would queue a
+        // refund once the amount allowed it).
+        let order = awaiting_order("0.05", "auto_swap");
+        let p = xlm_payment("GRESERVE", "0.05");
+        assert_eq!(
+            classify_deposit(&p, &r, Some(&order)),
+            DepositAction::Dust {
+                amount_minor: 500_000
+            }
+        );
+        // Exactly the threshold is a deposit again.
+        let p = xlm_payment("GRESERVE", "0.1");
+        assert_eq!(
+            classify_deposit(&p, &r, None),
+            DepositAction::Unmatched {
+                reason: "no_match",
+                currency: Some(RESERVE_CURRENCY_XLM),
+                amount_minor: Some(1_000_000),
+            }
+        );
+    }
+
+    #[test]
+    fn gas_latch_sql_flips_only_on_a_crossing() {
+        assert!(GAS_SHORT_LATCH_SQL.contains("WHERE id AND gas_short_since IS NULL"));
+        assert!(GAS_SHORT_LATCH_SQL.contains("SET gas_short_since = CURRENT_TIMESTAMP"));
+        assert!(GAS_RESTORED_LATCH_SQL.contains("WHERE id AND gas_short_since IS NOT NULL"));
+        assert!(GAS_RESTORED_LATCH_SQL.contains("SET gas_short_since = NULL"));
+        // The column the latch writes is the one 042 adds.
+        assert!(
+            include_str!("../../migrations/042_reserve_dust_and_gas.sql")
+                .contains("ADD COLUMN IF NOT EXISTS gas_short_since TIMESTAMP WITH TIME ZONE")
+        );
+    }
+
+    #[test]
+    fn dust_is_native_inbound_and_positive_only() {
+        let r = reserve();
+        // Outgoing: not the reserve's inflow at all.
+        assert_eq!(dust_amount(&xlm_payment("GOTHER", "0.01"), &r), None);
+        // A stablecoin below 0.1 is not lumen dust; it stays on the ordinary
+        // path (recorded, credited, refund skipped as dust).
+        let mut usdc = xlm_payment("GRESERVE", "0.01");
+        usdc.asset_type = "credit_alphanum4".to_string();
+        usdc.asset_code = Some("USDC".to_string());
+        usdc.asset_issuer = Some("GISSUER".to_string());
+        assert_eq!(dust_amount(&usdc, &r), None);
+        assert!(matches!(
+            classify_deposit(&usdc, &r, None),
+            DepositAction::Unmatched { .. }
+        ));
+        // A foreign token is never credited, dust-sized or not.
+        let mut foreign = usdc.clone();
+        foreign.asset_issuer = Some("GSOMEONE".to_string());
+        assert_eq!(dust_amount(&foreign, &r), None);
+        // Zero and unparseable amounts are not dust (nothing to credit).
+        assert_eq!(dust_amount(&xlm_payment("GRESERVE", "0"), &r), None);
+        assert_eq!(dust_amount(&xlm_payment("GRESERVE", "x"), &r), None);
+        // Threshold off: every native inflow is a deposit.
+        let off = ConversionReserve {
+            min_xlm_deposit_minor: 0,
+            ..reserve()
+        };
+        assert_eq!(
+            dust_amount(&xlm_payment("GRESERVE", "0.0000001"), &off),
+            None
+        );
     }
 
     /// The same reserve with USDT0 configured (pinned to its own issuer).

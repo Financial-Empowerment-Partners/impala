@@ -195,6 +195,25 @@ pub async fn get_status(
         }
     }
 
+    let gas = match &reserve {
+        Some(Extension(r)) => {
+            let status = crate::exchange::reserve::gas_status(&pool, r)
+                .await
+                .map_err(db_err("gas status"))?;
+            Some(crate::models::ReserveGasView {
+                min_minor: r.gas_min_minor,
+                xlm_per_stablecoin_minor: r.gas_ratio_minor,
+                stablecoin_total_minor: status.stablecoin_total_minor,
+                required_minor: status.required_minor,
+                xlm_available_minor: status.xlm_available_minor,
+                shortfall_minor: status.shortfall_minor(),
+                short: status.is_short(),
+                min_xlm_deposit_minor: r.min_xlm_deposit_minor,
+            })
+        }
+        None => None,
+    };
+
     Ok(Json(ReserveStatusResponse {
         configured,
         refunds_enabled,
@@ -203,6 +222,7 @@ pub async fn get_status(
         buckets,
         policies,
         pending,
+        gas,
     }))
 }
 

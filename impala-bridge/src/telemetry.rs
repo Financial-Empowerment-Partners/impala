@@ -75,6 +75,9 @@ pub struct AppMetrics {
     pub reserve_payout_failures: Counter<u64>,
     pub reserve_expiries: Counter<u64>,
     pub reserve_unmatched_deposits: Counter<u64>,
+    /// Native inflows below the deposit threshold: credited, otherwise
+    /// ignored. A sustained rate is a dust flood, not money.
+    pub reserve_dust_deposits: Counter<u64>,
     pub reserve_manual_entries: Counter<u64>,
     pub reserve_refunds_queued: Counter<u64>,
     pub reserve_refunds_sent: Counter<u64>,
@@ -263,6 +266,12 @@ impl AppMetrics {
             reserve_unmatched_deposits: meter
                 .u64_counter("reserve.unmatched_deposits")
                 .with_description("Stray inflows to the reserve account recorded for admin review")
+                .build(),
+            reserve_dust_deposits: meter
+                .u64_counter("reserve.dust_deposits")
+                .with_description(
+                    "Native inflows below the reserve deposit threshold (credited, not queued)",
+                )
                 .build(),
             reserve_manual_entries: meter
                 .u64_counter("reserve.manual_entries")

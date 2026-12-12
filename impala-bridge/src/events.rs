@@ -169,6 +169,21 @@ pub enum AccountEvent {
         available_minor: i64,
         low_water_minor: i64,
     },
+    /// The XLM bucket fell below the lumen gas reserve the stablecoin
+    /// holdings require (042). Emitted once per crossing, by the watcher;
+    /// the reserve takes no new orders until it is restored.
+    ReserveGasShort {
+        account_id: String,
+        required_minor: i64,
+        xlm_available_minor: i64,
+        shortfall_minor: i64,
+    },
+    /// The lumen gas reserve is whole again (042).
+    ReserveGasRestored {
+        account_id: String,
+        required_minor: i64,
+        xlm_available_minor: i64,
+    },
     /// Admin edited a reserve policy. account_id is the acting admin.
     ReservePolicyUpdated {
         account_id: String,
@@ -413,6 +428,8 @@ impl AccountEvent {
                 "reserve.unmatched_deposit_summary"
             }
             AccountEvent::ReserveLowWater { .. } => "reserve.low_water",
+            AccountEvent::ReserveGasShort { .. } => "reserve.gas_short",
+            AccountEvent::ReserveGasRestored { .. } => "reserve.gas_restored",
             AccountEvent::ReservePolicyUpdated { .. } => "reserve.policy_updated",
             AccountEvent::ReserveRefundQueued { .. } => "reserve.refund_queued",
             AccountEvent::ReserveRefundSent { .. } => "reserve.refund_sent",
@@ -468,6 +485,8 @@ impl AccountEvent {
             | AccountEvent::ReserveUnmatchedDeposit { account_id, .. }
             | AccountEvent::ReserveUnmatchedDepositSummary { account_id, .. }
             | AccountEvent::ReserveLowWater { account_id, .. }
+            | AccountEvent::ReserveGasShort { account_id, .. }
+            | AccountEvent::ReserveGasRestored { account_id, .. }
             | AccountEvent::ReservePolicyUpdated { account_id, .. }
             | AccountEvent::ReserveRefundQueued { account_id, .. }
             | AccountEvent::ReserveRefundSent { account_id, .. }
@@ -627,6 +646,24 @@ impl AccountEvent {
                 "currency": currency,
                 "available_minor": available_minor,
                 "low_water_minor": low_water_minor,
+            }),
+            AccountEvent::ReserveGasShort {
+                required_minor,
+                xlm_available_minor,
+                shortfall_minor,
+                ..
+            } => json!({
+                "required_minor": required_minor,
+                "xlm_available_minor": xlm_available_minor,
+                "shortfall_minor": shortfall_minor,
+            }),
+            AccountEvent::ReserveGasRestored {
+                required_minor,
+                xlm_available_minor,
+                ..
+            } => json!({
+                "required_minor": required_minor,
+                "xlm_available_minor": xlm_available_minor,
             }),
             AccountEvent::ReservePolicyUpdated {
                 provider,
@@ -1307,8 +1344,11 @@ mod tests {
             "mfa.device_key_registered",
             "mfa.device_key_revoked",
             "mfa.policy_changed",
+            // 042: the lumen gas reserve behind the stablecoin holdings.
+            "reserve.gas_short",
+            "reserve.gas_restored",
         ];
-        assert_eq!(FROZEN.len(), 36);
+        assert_eq!(FROZEN.len(), 38);
         let src = include_str!("events.rs");
         let event_type_fn = src
             .find("pub fn event_type(&self)")

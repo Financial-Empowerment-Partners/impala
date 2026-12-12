@@ -871,6 +871,8 @@ pub const VALID_RESERVE_ENTRY_KINDS: &[&str] = &[
     "refund_intent",
     "refund_sent",
     "refund_reversal",
+    // Sub-threshold lumen inflows (042).
+    "dust_deposit",
 ];
 
 /// Max length of a journal `kind` (mirrors the VARCHAR(24) column).
@@ -1158,6 +1160,40 @@ pub const RESERVE_REFUND_MAX_PER_TICK: i64 = 5;
 /// and a feed event apiece. An admin can still return dust by hand through
 /// `POST /admin/exchange-reserve/refunds`.
 pub const RESERVE_REFUND_MIN_MINOR: i64 = 1_000_000;
+
+/// Smallest native (XLM) inflow the reserve treats as a deposit, as a decimal
+/// XLM string (`RESERVE_MIN_XLM_DEPOSIT`). A native payment below it is
+/// credited to the XLM bucket with one `dust_deposit` journal line, so the
+/// ledger still equals the chain, and nothing else: no unmatched-queue row,
+/// no feed event, no refund obligation, and it can never match an order or
+/// a replenishment cycle. "0" turns the rule off. The default equals
+/// [`RESERVE_REFUND_MIN_MINOR`]: what already earned no refund.
+pub const DEFAULT_RESERVE_MIN_XLM_DEPOSIT: &str = "0.1";
+
+/// Ceiling on `RESERVE_MIN_XLM_DEPOSIT` (1000 XLM at 7dp). A threshold above
+/// it is far more likely a units mistake than a policy, and it would make
+/// every ordinary top-up vanish from the unmatched queue.
+pub const RESERVE_MIN_XLM_DEPOSIT_MAX_MINOR: i64 = 10_000_000_000;
+
+/// The lumens the reserve keeps for fees and its own minimum balance,
+/// whatever it holds (`RESERVE_GAS_MIN_XLM`, decimal XLM). The operator
+/// sizes it to cover the account's minimum balance (1 XLM plus 0.5 XLM per
+/// trustline) with fee headroom on top.
+pub const DEFAULT_RESERVE_GAS_MIN_XLM: &str = "5";
+
+/// Lumens kept per ONE whole unit of stablecoin held, across every
+/// configured stablecoin (`RESERVE_GAS_XLM_PER_STABLECOIN`, decimal XLM).
+/// The gas reserve is the LARGER of this product and the fixed minimum.
+/// A fixed ratio, not a market price: the requirement must never move or
+/// become unknowable because a price provider is down. "0" leaves only the
+/// minimum.
+pub const DEFAULT_RESERVE_GAS_XLM_PER_STABLECOIN: &str = "0";
+
+/// Ceilings on the two gas settings (1,000,000 XLM and 100 XLM per unit).
+/// Past them the value is a units mistake that would silently stop every
+/// reserve order.
+pub const RESERVE_GAS_MIN_XLM_MAX_MINOR: i64 = 10_000_000_000_000;
+pub const RESERVE_GAS_RATIO_MAX_MINOR: i64 = 1_000_000_000;
 
 /// `reserve.unmatched_deposit` events emitted per SENDER per watcher tick.
 /// Rows past the budget still land in the unmatched queue and the journal

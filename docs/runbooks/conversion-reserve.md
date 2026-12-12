@@ -147,6 +147,34 @@ against the pool.
   suggested top-up tells you when.
 - **Low-water alerts**: set per-bucket low-water marks; crossing one emits a
   `reserve.low_water` outbox event (admin webhooks) once per crossing order.
+- **Dust**: a native (XLM) inflow below `RESERVE_MIN_XLM_DEPOSIT` (default
+  0.1 XLM, `0` = off) is credited to the XLM bucket with one `dust_deposit`
+  journal line and otherwise ignored: it does not appear under "Unmatched
+  deposits", raises no event, earns no refund and never matches an order or
+  a replenishment cycle, whatever memo it carries. This is what an
+  address-poisoning payment (a few stroops from a lookalike of a real
+  sender) becomes. The ledger still equals the chain. An auto-swap whose
+  pay-in would be below the threshold is not diverted. To return dust by
+  hand, use `POST /admin/exchange-reserve/refunds`. Dust-sized stablecoin
+  inflows are unaffected: they are recorded as before and skip the refund.
+- **Lumen gas reserve**: the reserve keeps XLM behind its stablecoins for
+  fees. Required = the larger of `RESERVE_GAS_MIN_XLM` and
+  `RESERVE_GAS_XLM_PER_STABLECOIN` x (USDC + USDT0 held, available + held).
+  `GET /admin/exchange-reserve` reports it under `gas`, and the dashboard
+  shows it under the buckets. While the XLM bucket's `available` is below
+  the requirement:
+  - no new order or price lock is taken (requests fall through to their
+    provider; `reserve.fallbacks{reason="gas_short"}` counts them);
+  - replenishment may not sell lumens the requirement covers, and may not
+    buy enough stablecoin to push the reserve short;
+  - orders already accepted and refunds are NOT held back;
+  - `reserve.gas_short` fires once when it starts and `reserve.gas_restored`
+    once when it ends (admin webhooks).
+  To clear it, send XLM to the reserve address: an unmemoed inflow at or
+  above the dust threshold is credited through the unmatched queue.
+  Note that buying or receiving stablecoins RAISES the requirement when the
+  ratio is non-zero. Both settings are startup configuration; apply
+  migration 042 before rolling a binary that has them.
 
 ## Frozen payouts (on_hold queue)
 

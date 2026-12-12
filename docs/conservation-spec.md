@@ -144,8 +144,8 @@ consulted on that path (`pause_path_never_touches_redis`,
 Order statuses: `created`, `awaiting_deposit`, `processing`, `on_hold`,
 `completed`, `failed`, `refunded`, `expired`. Journal kinds on this path:
 `quote_hold`, `quote_release`, `quote_consume`, `hold`, `hold_release`,
-`deposit`, `unmatched_deposit`, `payout_attempt`, `fulfillment`,
-`disbursement`.
+`deposit`, `unmatched_deposit`, `dust_deposit`, `payout_attempt`,
+`fulfillment`, `disbursement`.
 
 | Transition | Owner | Unique id | Idempotency anchor | Crash recovery | Event | Pinning test |
 |---|---|---|---|---|---|---|
@@ -354,6 +354,8 @@ shared fixture.
 | Payout retries | `RESERVE_MAX_PAYOUT_ATTEMPTS` (5) | payout driver | definitive rejections only; ambiguous ⇒ `on_hold` |
 | Refund master switch and caps | `conversion_reserve_state.refunds_enabled` (default off); per bucket `conversion_reserve.refund_max_minor`, `refund_daily_max_minor` (`0` disables); `RESERVE_REFUND_MIN_MINOR` (dust), `RESERVE_REFUND_MAX_ATTEMPTS` (3), `RESERVE_REFUND_COOLDOWN_SECS` (300), `RESERVE_REFUND_MAX_PER_TICK` (5) | `PUT /admin/exchange-reserve/settings`, `PUT /admin/exchange-reserve/buckets/{currency}`; `POST /admin/exchange-reserve/refunds/{refund_id}/resolve` (`ManageReserve`) | USD float is never refunded on-chain |
 | Replenishment switch and caps | `conversion_reserve_replenish_policy.enabled`, `max_spend_minor`, `daily_spend_cap_minor`, `cooldown_secs`, `min_float_minor`, `min_price_minor`, `max_slippage_bps`; `RESERVE_REPLENISH_MAX_PER_TICK` (2); `RESERVE_REPLENISH_STALE_SECS` (600) | `PUT /admin/exchange-reserve/replenishment/policies/{kind}`, `POST .../replenishment/run`, `.../{cycle_id}/confirm-fiat`, `.../{cycle_id}/write-off` (`ManageReserve`) | `0` caps refuse; `uq_crr_inflight` one cycle per kind; `uq_crr_send_tx_hash` one envelope per cycle |
+| Deposit threshold (dust) | `RESERVE_MIN_XLM_DEPOSIT` (decimal XLM, default `0.1`, `0` off; `RESERVE_MIN_XLM_DEPOSIT_MAX_MINOR`) | startup configuration; decided in `reserve_watch::dust_amount` before any memo lookup | a native inflow below it is credited with one `dust_deposit` line (ledger = chain) and nothing else: no unmatched row, no event, no refund, no order or cycle match; an auto-swap whose pay-in would be dust is not diverted (`pay_in_is_dust`) |
+| Lumen gas reserve | `RESERVE_GAS_MIN_XLM` (default `5`), `RESERVE_GAS_XLM_PER_STABLECOIN` (default `0`); required = the larger of the minimum and the ratio × configured stablecoins held (`required_gas_minor`, ceiling, saturating) | startup configuration; read from the buckets by `RESERVE_GAS_STATUS_SQL` | while XLM `available` is below it no order or price lock is taken (`gas_gate_open`, fails closed) and a replenishment sale may not use those lumens nor buy its way short (`spend_ceiling`, `sale_keeps_gas_reserve`); accepted orders and refunds are not held back; `reserve.gas_short` / `reserve.gas_restored` once per crossing (`conversion_reserve_state.gas_short_since`) |
 | Bucket floors and drift | `conversion_reserve.low_water`, `drift_tolerance_minor` | `PUT /admin/exchange-reserve/buckets/{currency}` (`ManageReserve`) | `low_water` alerts (`reserve.low_water`); `drift_tolerance_minor` bounds §4.2 and gates `reserve.drift` |
 | Admin journal bookings | `topup`, `withdrawal`, `adjustment`, `held_adjustment` | `POST /admin/exchange-reserve/entries` (`ManageReserve`) | guarded by `RESERVE_BUCKET_APPLY_SQL` (both columns stay ≥ 0); order-linked kinds are never admin-writable |
 | Trustlines | reserve account only, generate-only seed | `POST /admin/exchange-reserve/trustlines` | the only path that signs a change-trust from the reserve |
@@ -445,7 +447,7 @@ shared fixture.
   `replenish_sent`, `replenish_credit`, `replenish_refund`,
   `replenish_release`, `offramp_hold`, `offramp_attempt`, `offramp_sent`,
   `offramp_refund`, `fiat_in_transit`, `fiat_confirmed`, `fiat_written_off`,
-  `refund_intent`, `refund_sent`, `refund_reversal`.
+  `refund_intent`, `refund_sent`, `refund_reversal`, `dust_deposit`.
 - `VALID_CUSTODIAL_INTENT_STATUSES`: `prepared`, `submitted`, `settled`,
   `rejected`, `ambiguous`.
 - `VALID_CUSTODIAL_INTENT_RESOLUTIONS`: `submit_ok`, `submit_rejected`,
@@ -475,7 +477,8 @@ destination, memo, Stellar hash, signable, signature, secret or PII.
 `reserve.trustline_added`, `reserve.fulfilled`, `reserve.payout_pending`,
 `reserve.disbursement_pending`, `reserve.order_expired`,
 `reserve.unmatched_deposit`, `reserve.unmatched_deposit_summary`,
-`reserve.low_water`, `reserve.policy_updated`, `reserve.refund_queued`,
+`reserve.low_water`, `reserve.gas_short`, `reserve.gas_restored`,
+`reserve.policy_updated`, `reserve.refund_queued`,
 `reserve.refund_sent`, `reserve.refund_failed`, `reserve.entry_recorded`,
 `account.role_changed`, `bridge.key_imported`, `bridge.key_revoked`,
 `bridge.seed_provisioned`, `custodial.payment_settled`,

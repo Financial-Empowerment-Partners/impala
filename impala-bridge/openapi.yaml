@@ -1615,7 +1615,8 @@ paths:
           schema:
             type: string
             enum: [hold, hold_release, deposit, unmatched_deposit, payout_attempt,
-                   fulfillment, disbursement, topup, withdrawal, adjustment, held_adjustment]
+                   fulfillment, disbursement, topup, withdrawal, adjustment, held_adjustment,
+                   dust_deposit]
       responses:
         '200':
           description: Journal page (newest first).
@@ -1635,6 +1636,10 @@ paths:
         credited to reserve inventory (`unmatched_deposit` journal entries)
         so the ledger still tracks the chain; disposition (refund/absorb) is
         an ops decision per the runbook.
+
+        A native (XLM) inflow below `RESERVE_MIN_XLM_DEPOSIT` never appears
+        here: it is credited with a single `dust_deposit` journal entry and
+        otherwise ignored (no queue row, no event, no refund, no order match).
       parameters:
         - in: query
           name: page
@@ -5408,7 +5413,39 @@ components:
             processing: { type: integer, format: int64 }
             on_hold: { type: integer, format: int64 }
             awaiting_disbursement: { type: integer, format: int64 }
+        gas: { $ref: '#/components/schemas/ReserveGasView' }
       required: [configured, buckets, policies, pending]
+
+    ReserveGasView:
+      type: object
+      description: |
+        The lumens kept behind the stablecoin holdings for fees, in stroops
+        (7 decimal places). `required_minor` is the larger of `min_minor` and
+        `xlm_per_stablecoin_minor` lumens per whole stablecoin unit held.
+        While `short` is true the reserve takes no new orders or price locks
+        (requests go to their provider) and replenishment may not sell
+        lumens; accepted orders and refunds continue. Present only when the
+        reserve is configured.
+      properties:
+        min_minor: { type: integer, format: int64, description: RESERVE_GAS_MIN_XLM. }
+        xlm_per_stablecoin_minor:
+          type: integer
+          format: int64
+          description: RESERVE_GAS_XLM_PER_STABLECOIN, stroops per whole stablecoin unit.
+        stablecoin_total_minor:
+          type: integer
+          format: int64
+          description: Ledger total (available + held) across the configured stablecoins.
+        required_minor: { type: integer, format: int64 }
+        xlm_available_minor: { type: integer, format: int64, description: The XLM bucket's available balance. }
+        shortfall_minor: { type: integer, format: int64 }
+        short: { type: boolean }
+        min_xlm_deposit_minor:
+          type: integer
+          format: int64
+          description: RESERVE_MIN_XLM_DEPOSIT; native inflows below it are credited as dust. 0 = no threshold.
+      required: [min_minor, xlm_per_stablecoin_minor, stablecoin_total_minor, required_minor,
+                 xlm_available_minor, shortfall_minor, short, min_xlm_deposit_minor]
 
     ReserveQuoteView:
       type: object
