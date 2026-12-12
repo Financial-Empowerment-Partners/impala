@@ -35,6 +35,23 @@ data class SetCardStellarKeyRequest(
     val stellar_proof_sig: String
 )
 
+/**
+ * `PUT /card/auth-key`: the P-384 authentication key of an applet 0.5 card
+ * that is already registered (docs/pqc-p384.md §4.4). [auth_pubkey] is the
+ * 97-byte uncompressed point as 194 lowercase hex characters;
+ * [auth_binding_sig] (the card's P-256 key over AKEY_A) and [auth_proof_sig]
+ * (the P-384 key over AKEY_B) are trimmed DER, lowercase hex. The bridge
+ * rebuilds both messages from the caller's account, the card id and the EC
+ * key on the card's row and verifies both; a repeat for the same key
+ * succeeds, and a card's key is never replaced.
+ */
+data class SetCardAuthKeyRequest(
+    val card_id: String,
+    val auth_pubkey: String,
+    val auth_binding_sig: String,
+    val auth_proof_sig: String
+)
+
 data class DeleteCardRequest(
     val card_id: String
 )

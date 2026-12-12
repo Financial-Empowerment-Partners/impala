@@ -27,6 +27,17 @@ import (
 // whose server cannot take SEP-10 (exactly the cases of fallbackFor), signs
 // the legacy challenge (SIGN_AUTH, POST /auth/card) in the same session.
 // Everything else is an error, never a downgrade.
+//
+// A card with a P-384 authentication key (applet 0.5: policy bit 0x08 of
+// GET_USER_VERIFICATION) signs every legacy challenge and every PIN proof
+// twice, SIGN_AUTH then SIGN_AUTH_384, and both signatures are sent: the
+// P-256 ones in the fields they always had, the P-384 ones beside them
+// (docs/pqc-p384.md §4.4). The bridge decides from its own card row which
+// one counts; this client never chooses, so a card whose key is not
+// registered yet and a bridge older than the key both keep working, and a
+// registered card cannot be downgraded. That rule is card.SignAuthBoth; it is
+// inside the legacy mechanism and the SEP-10 extras, not a case of
+// fallbackFor.
 
 // cardLoginFlags are the `login --card` flags.
 type cardLoginFlags struct {
@@ -159,6 +170,9 @@ type cardSignIn struct {
 	mechanism         string
 	fallback          sep10Fallback
 	stellarAddress    string
+	// bothKeys: a P-384 signature (the sign-in's, or the PIN proof's) went
+	// out beside the P-256 one.
+	bothKeys bool
 }
 
 func (a *App) runCardLogin(opts options, f cardLoginFlags, device bool) int {
@@ -234,7 +248,8 @@ func (a *App) runCardLogin(opts options, f cardLoginFlags, device bool) int {
 			return a.fail("%v", err)
 		}
 	}
-	x := &cardExtras{cd: cd, pinVerified: pinVerified, devKey: devKey, account: account}
+	x := &cardExtras{cd: cd, pinVerified: pinVerified, devKey: devKey, account: account,
+		authKey: uv != nil && uv.AuthKey}
 
 	var res *cardSignIn
 	switch {
@@ -291,6 +306,9 @@ func (a *App) runCardLogin(opts options, f cardLoginFlags, device bool) int {
 	default:
 		fmt.Fprintln(a.err, "Mechanism: legacy card challenge (the card has no Stellar key)")
 	}
+	if res.bothKeys {
+		fmt.Fprintln(a.err, "Card keys: signed with both (P-256 and P-384); the bridge goes by the one it has registered")
+	}
 	fmt.Fprintf(a.err, "Factors:   %s\n", amrText(claims.Amr))
 	if claims.MFARequired && !claims.HasMFA() {
 		fmt.Fprintln(a.err, "notice: this account must be multi-factor; sign in again with --pin, or step up "+
@@ -305,37 +323,63 @@ func sameUUID(a, b string) bool {
 }
 
 // cardExtras makes the optional MFA extras over the value the card signed:
-// the PIN proof (SIGN_AUTH P1=01, only after VERIFY_PIN) and the device
-// assertion (purpose card / SEP-10 sign-in).
+// the PIN proof (SIGN_AUTH P1=01, and SIGN_AUTH_384 P1=01 on a card with an
+// authentication key; only after VERIFY_PIN) and the device assertion
+// (purpose card / SEP-10 sign-in).
 type cardExtras struct {
 	cd          *card.Card
 	pinVerified bool
 	devKey      *config.DeviceKey
 	account     string
+	// authKey: the card reported a P-384 authentication key and signs with
+	// both keys.
+	authKey bool
 }
 
-func (x *cardExtras) make(purpose byte, challenge []byte) (pinProof, keyID, devSig string, err error) {
-	if x.pinVerified {
-		p, err := x.cd.SignAuth(challenge, true)
-		if err != nil {
-			return "", "", "", err
-		}
-		pinProof = hex.EncodeToString(p)
+// madeExtras are the extras as they go on the wire (hex; empty = absent).
+type madeExtras struct {
+	pinProof, pinProofP384 string
+	keyID, devSig          string
+}
+
+// pinProofs makes the PIN proof under every key the card signs in with.
+func (x *cardExtras) pinProofs(challenge []byte) (p256, p384 string, err error) {
+	if !x.pinVerified {
+		return "", "", nil
 	}
-	if x.devKey != nil {
-		if len(challenge) != devicekey.ChallengeLength {
-			return "", "", "", fmt.Errorf("the device key signs 32-byte challenges; this one is %d bytes", len(challenge))
-		}
-		priv, err := devicekey.ParsePrivate(x.devKey.PrivateKey, x.devKey.PublicKey)
-		if err != nil {
-			return "", "", "", err
-		}
-		if devSig, err = devicekey.Assert(priv, purpose, x.account, challenge); err != nil {
-			return "", "", "", err
-		}
-		keyID = x.devKey.KeyID
+	a, b, err := x.cd.SignAuthBoth(challenge, true, x.authKey)
+	if err != nil {
+		return "", "", err
 	}
-	return pinProof, keyID, devSig, nil
+	return hex.EncodeToString(a), hex.EncodeToString(b), nil
+}
+
+// device makes the device assertion.
+func (x *cardExtras) device(purpose byte, challenge []byte) (keyID, devSig string, err error) {
+	if x.devKey == nil {
+		return "", "", nil
+	}
+	if len(challenge) != devicekey.ChallengeLength {
+		return "", "", fmt.Errorf("the device key signs 32-byte challenges; this one is %d bytes", len(challenge))
+	}
+	signer, err := deviceSigner(x.devKey)
+	if err != nil {
+		return "", "", err
+	}
+	if devSig, err = signer.Assert(purpose, x.account, challenge); err != nil {
+		return "", "", err
+	}
+	return x.devKey.KeyID, devSig, nil
+}
+
+func (x *cardExtras) make(purpose byte, challenge []byte) (m madeExtras, err error) {
+	if m.pinProof, m.pinProofP384, err = x.pinProofs(challenge); err != nil {
+		return madeExtras{}, err
+	}
+	if m.keyID, m.devSig, err = x.device(purpose, challenge); err != nil {
+		return madeExtras{}, err
+	}
+	return m, nil
 }
 
 func (a *App) sep10CardSignIn(ctx context.Context, c *bridge.Client, opts options, homeDomain string,
@@ -380,12 +424,12 @@ func (a *App) sep10CardSignIn(ctx context.Context, c *bridge.Client, opts option
 	if err != nil {
 		return nil, err
 	}
-	pinProof, keyID, devSig, err := x.make(devicekey.PurposeSep10SignIn, ch.Hash())
+	m, err := x.make(devicekey.PurposeSep10SignIn, ch.Hash())
 	if err != nil {
 		return nil, err
 	}
 	raw, tok, err := sc.Submit(ctx, prepared.WebAuthEndpoint, envelope, sep10.Extras{
-		PinProof: pinProof, DeviceKeyID: keyID, DeviceSignature: devSig,
+		PinProof: m.pinProof, PinProofP384: m.pinProofP384, DeviceKeyID: m.keyID, DeviceSignature: m.devSig,
 	})
 	if err != nil {
 		return nil, err
@@ -395,7 +439,7 @@ func (a *App) sep10CardSignIn(ctx context.Context, c *bridge.Client, opts option
 	}
 	addr, _ := sep10.EncodeAccountID(key.PublicKey)
 	return &cardSignIn{temporal: tok.TemporalToken, refresh: tok.RefreshToken, raw: raw,
-		mechanism: "SEP-10", stellarAddress: addr}, nil
+		mechanism: "SEP-10", stellarAddress: addr, bothKeys: m.pinProofP384 != ""}, nil
 }
 
 func (a *App) legacyCardSignIn(ctx context.Context, c *bridge.Client, id *card.Identity, x *cardExtras,
@@ -408,24 +452,21 @@ func (a *App) legacyCardSignIn(ctx context.Context, c *bridge.Client, id *card.I
 	if err != nil || len(challenge) < 8 || len(challenge) > 64 {
 		return nil, errors.New("the bridge's card challenge is not 8..64 bytes of hex")
 	}
-	sig, err := x.cd.SignAuth(challenge, false)
+	// Both signatures, one counts: SIGN_AUTH, then SIGN_AUTH_384 on a card
+	// with an authentication key; the PIN proof the same way.
+	sig, sig384, err := x.cd.SignAuthBoth(challenge, false, x.authKey)
 	if err != nil {
 		return nil, err
 	}
-	req := bridge.CardTokenRequest{CardID: id.WireCardID(), Signature: hex.EncodeToString(sig)}
-	if x.pinVerified {
-		p, err := x.cd.SignAuth(challenge, true)
-		if err != nil {
-			return nil, err
-		}
-		req.PinProof = hex.EncodeToString(p)
+	m, err := x.make(devicekey.PurposeCardSignIn, challenge)
+	if err != nil {
+		return nil, err
 	}
-	if x.devKey != nil {
-		_, keyID, devSig, err := (&cardExtras{devKey: x.devKey, account: x.account}).make(devicekey.PurposeCardSignIn, challenge)
-		if err != nil {
-			return nil, err
-		}
-		req.DeviceKeyID, req.DeviceSignature = keyID, devSig
+	req := bridge.CardTokenRequest{
+		CardID:    id.WireCardID(),
+		Signature: hex.EncodeToString(sig), SignatureP384: hex.EncodeToString(sig384),
+		PinProof: m.pinProof, PinProofP384: m.pinProofP384,
+		DeviceKeyID: m.keyID, DeviceSignature: m.devSig,
 	}
 	resp, raw, err := c.CardToken(ctx, req)
 	if err != nil {
@@ -435,5 +476,5 @@ func (a *App) legacyCardSignIn(ctx context.Context, c *bridge.Client, id *card.I
 		return nil, errors.New("the bridge returned no token pair")
 	}
 	return &cardSignIn{temporal: resp.TemporalToken, refresh: resp.RefreshToken, raw: raw,
-		mechanism: "legacy", fallback: fb}, nil
+		mechanism: "legacy", fallback: fb, bothKeys: req.SignatureP384 != "" || req.PinProofP384 != ""}, nil
 }

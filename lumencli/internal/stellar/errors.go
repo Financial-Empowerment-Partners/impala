@@ -25,7 +25,8 @@ func wrapHorizonError(context string, err error) error {
 
 	if codes, e := herr.ResultCodes(); e == nil && codes != nil {
 		if len(codes.OperationCodes) > 0 {
-			return fmt.Errorf("%s: %s (tx=%s, ops=%v)", context, title, codes.TransactionCode, codes.OperationCodes)
+			return fmt.Errorf("%s: %s (tx=%s, ops=%v)%s",
+				context, title, codes.TransactionCode, codes.OperationCodes, explainOperationCodes(codes.OperationCodes))
 		}
 		if codes.TransactionCode != "" {
 			return fmt.Errorf("%s: %s (tx=%s)", context, title, codes.TransactionCode)
@@ -35,4 +36,31 @@ func wrapHorizonError(context string, err error) error {
 		return fmt.Errorf("%s: %s — %s", context, title, detail)
 	}
 	return fmt.Errorf("%s: %s", context, title)
+}
+
+// operationCodeHints says in plain words what the issued-asset result codes
+// mean. The codes are the network's own verdict and stay in the message; the
+// hint only saves a trip to the documentation. Codes whose meaning differs
+// between operations (op_malformed, op_low_reserve) are left to speak for
+// themselves.
+var operationCodeHints = map[string]string{
+	"op_src_no_trust":       "the sending account has no trustline for this asset",
+	"op_no_trust":           "the destination has no trustline for this asset",
+	"op_underfunded":        "the sending account does not hold enough of this asset",
+	"op_line_full":          "the payment would take the destination over its trustline limit",
+	"op_not_authorized":     "the asset's issuer has not authorized the destination to hold it",
+	"op_src_not_authorized": "the asset's issuer has not authorized the sending account to hold it",
+	"op_no_issuer":          "the asset's issuer does not exist on this network",
+	"op_invalid_limit":      "the limit is below what the trustline holds; a trustline can be removed only at a zero balance",
+}
+
+// explainOperationCodes renders the hint for the first operation code that
+// has one, as a clause to append, or "".
+func explainOperationCodes(codes []string) string {
+	for _, code := range codes {
+		if hint, ok := operationCodeHints[code]; ok {
+			return " — " + hint
+		}
+	}
+	return ""
 }

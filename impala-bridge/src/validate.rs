@@ -1,4 +1,7 @@
-use crate::constants::{CARD_SIGNATURE_MAX_BYTES, MAX_EMAIL_LENGTH, STELLAR_ACCOUNT_ID_LENGTH};
+use crate::constants::{
+    CARD_AUTH_SIGNATURE_MAX_BYTES, CARD_SIGNATURE_MAX_BYTES, MAX_EMAIL_LENGTH,
+    STELLAR_ACCOUNT_ID_LENGTH,
+};
 use crate::error::AppError;
 use std::net::IpAddr;
 
@@ -230,10 +233,20 @@ pub fn validate_ec_pubkey(key: &str) -> Result<(), AppError> {
 /// Validate a hex-encoded ECDSA signature: even-length hex string decoding to
 /// 8..=72 bytes (an ASN.1 DER P-256 signature is at most 72 bytes).
 pub fn validate_hex_signature(sig: &str) -> Result<(), AppError> {
-    if !sig.len().is_multiple_of(2) || sig.len() < 16 || sig.len() > CARD_SIGNATURE_MAX_BYTES * 2 {
+    validate_hex_signature_max(sig, CARD_SIGNATURE_MAX_BYTES)
+}
+
+/// Validate a hex-encoded P-384 card signature (`signature_p384`,
+/// `SIGN_AUTH_384`): even-length hex decoding to 8..=104 bytes.
+pub fn validate_hex_signature_p384(sig: &str) -> Result<(), AppError> {
+    validate_hex_signature_max(sig, CARD_AUTH_SIGNATURE_MAX_BYTES)
+}
+
+fn validate_hex_signature_max(sig: &str, max_bytes: usize) -> Result<(), AppError> {
+    if !sig.len().is_multiple_of(2) || sig.len() < 16 || sig.len() > max_bytes * 2 {
         return Err(AppError::BadRequest(format!(
             "Signature must be an even-length hex string of at most {} characters",
-            CARD_SIGNATURE_MAX_BYTES * 2
+            max_bytes * 2
         )));
     }
     if !sig.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -888,6 +901,11 @@ mod tests {
     #[test]
     fn test_hex_signature_too_long() {
         assert!(validate_hex_signature(&"ab".repeat(73)).is_err());
+        // The P-384 field takes up to 104 bytes; one byte more does not pass.
+        assert!(validate_hex_signature_p384(&"ab".repeat(73)).is_ok());
+        assert!(validate_hex_signature_p384(&"ab".repeat(104)).is_ok());
+        assert!(validate_hex_signature_p384(&"ab".repeat(105)).is_err());
+        assert!(validate_hex_signature_p384("3044").is_err());
     }
 
     #[test]

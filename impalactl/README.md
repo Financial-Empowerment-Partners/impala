@@ -13,7 +13,7 @@ Redis access, no privileged side channel. Whatever your token is allowed to do,
 
 ## Install
 
-Requires Go 1.26+. The only dependency is `golang.org/x/term`, for no-echo
+Requires Go 1.27+ (`crypto/mldsa`, for hybrid device keys). The only dependency is `golang.org/x/term`, for no-echo
 secret prompts.
 
 ```bash
@@ -102,7 +102,8 @@ impalactl mfa status                    # this session's factors, and whether th
 impalactl mfa totp enroll               # prints the otpauth:// URI (it carries the shared secret) once
 impalactl mfa step-up --totp            # code from $IMPALA_TOTP_CODE, a no-echo prompt, or stdin
 impalactl login alice --totp            # password, then the code, in one command
-impalactl mfa device enroll --label "ops laptop"
+impalactl mfa device enroll --label "ops laptop"    # a hybrid P-384 + ML-DSA-65 key (--alg p384-mldsa65)
+impalactl mfa device enroll --alg p384  # or p256, p384-mldsa44, p384-mldsa87
 impalactl mfa step-up --device          # this machine's device key signs a fresh challenge
 impalactl mfa device list               # marks this machine's key
 impalactl mfa device revoke <key-id>    # also forgets this machine's copy
@@ -113,6 +114,23 @@ new pair; `impalactl` replaces the stored credentials under the same lock it
 uses for refresh rotation. A refused step-up (a wrong code, an unknown key)
 changes nothing. With `--token`/`$IMPALA_TOKEN` the new pair cannot be stored,
 so `mfa step-up` then requires `--json`, which prints it.
+
+A device key has one signature suite, chosen with `mfa device enroll --alg`
+and stored with the key
+([`docs/pqc-p384.md`](../docs/pqc-p384.md) §2–3):
+
+| `--alg` | Key | Post-quantum |
+|---|---|---|
+| `p256` | ECDSA P-256 (every key enrolled before suites existed) | no |
+| `p384` | ECDSA P-384 | no |
+| `p384-mldsa44`, `p384-mldsa65` (default), `p384-mldsa87` | ECDSA P-384 **and** ML-DSA (FIPS 204); both sign, the bridge requires both | yes |
+
+Step-up, `login --device` and `login --card ... --device` sign with whatever
+suite the stored key has; `mfa device list` shows each key's suite (`ALG`). A
+bridge may restrict the suites it enrolls (`MFA_DEVICE_KEY_ALGS`): a refused
+`--alg` says so, enrolls nothing, and leaves no key file behind. A bridge
+from before suites existed enrolls only `--alg p256`. To change a key's
+suite, revoke it and enroll again.
 
 `mfa totp enroll` refuses to re-enroll an account that already has TOTP unless
 `--replace` is given: the bridge replaces the secret at once, and the current
@@ -152,9 +170,26 @@ is a port of the one reference flow, impala-lib's `CardSignIn`:
   session. A card whose policy requires a sign-in PIN is refused before any
   request unless `--pin` is given; a wrong PIN is an error.
 - `--device` adds this machine's device key for the card's account.
+- **Both signatures, one counts.** An applet 0.5 card with a P-384
+  authentication key (it says so in its `GET_USER_VERIFICATION` policy byte,
+  bit `0x08`) signs every legacy challenge and every PIN proof twice:
+  `SIGN_AUTH`, then `SIGN_AUTH_384`. Both are sent: the P-256 values in the
+  fields they always had (`signature`, `pin_proof`), the P-384 ones beside
+  them (`signature_p384` and `pin_proof_p384` on `POST /auth/card`,
+  `pin_proof_p384` among the SEP-10 extras). The bridge decides from its own
+  card row which one counts: the P-384 one, and no other, once the card's
+  authentication key is registered; the P-256 one until then. impalactl never
+  chooses, so a card whose key is not registered yet and a bridge older than
+  the key keep working, and a registered card cannot be downgraded. A card
+  without the key signs once and sends exactly the body it always sent.
+  `SIGN_AUTH_384` answering `623D` means the card has no key to sign with;
+  any other refusal is the outcome of the sign-in, never a dropped signature.
+  This is inside the legacy mechanism and the PIN proof: the three fallback
+  cases above are unchanged. Read
+  [`docs/pqc-p384.md`](../docs/pqc-p384.md) §4.4.
 
 ```bash
-impalactl card info --card tcp:127.0.0.1:9443            # read-only: applet, ids, Stellar key, PIN policy
+impalactl card info --card tcp:127.0.0.1:9443            # read-only: applet, ids, Stellar key, P-384 key, PIN policy
 impalactl login --card tcp:127.0.0.1:9443 --pin
 impalactl --endpoint http://127.0.0.1:8084 login --card tcp:127.0.0.1:9443 \
     --sep10-home-domain 10.0.2.2:8084                   # the demo bridge's SEP-10 name
@@ -414,14 +449,15 @@ reports; like `keys import --replace`, `--yes` never stands in for them.
 exactly that tool's command sequence, after one `SELECT`. It needs two
 tokens: the operator's (the stored session, `--token` or `$IMPALA_TOKEN`; it
 needs keys-manage, i.e. admin or key-custodian) for the certificate, and the
-card holder's (`$IMPALA_HOLDER_TOKEN`) for `POST /card` and
-`PUT /card/stellar-key`, which are the holder's own requests. Without
+card holder's (`$IMPALA_HOLDER_TOKEN`) for `POST /card`,
+`PUT /card/stellar-key` and `PUT /card/auth-key`, which are the holder's own
+requests. Without
 `$IMPALA_HOLDER_TOKEN` the session's own token is used only when its subject
 is `--account`; otherwise it is a usage error.
 
 ```bash
 impalactl card issuer show                               # public: is the card program configured
-impalactl card issuer generate                           # the first program key (generate-only)
+impalactl card issuer generate [--alg p256|p384]         # the first program key (generate-only)
 export IMPALA_ISSUE_KMK=…  IMPALA_CARD_PIN=…  IMPALA_CARD_MASTER_PIN=…  IMPALA_HOLDER_TOKEN=…
 impalactl card setup --card tcp:127.0.0.1:9443 --account 6f1d9c52-0b7e-4c3a-9e15-2a4b8c7d6e90 \
     [--currency XLM|USDC|USDT0] [--card-minor-scale 7] [--initial-counter 0] [--cap impala.cap]
@@ -432,17 +468,23 @@ In order, each step idempotent:
 1. **Pre-flight, before the card is touched:** the holder token is checked (a
    token for another account is refused; a missing one is reported before any
    secret is asked for), `GET /card-issuer` must say the program is
-   configured, `GET /network` names the network for the confirmation, and
-   then every secret is read. There is no local role check: an operator
+   configured (its key is P-256 or P-384: the key's length decides, and an
+   `alg` that disagrees with it is refused), `GET /network` names the network
+   for the confirmation, and then every secret is read. There is no local role check: an operator
    session without keys-manage gets the bridge's 403 at the certificate, and
    the card is left initialized and registered for the next run.
-2. `GET_VERSION` (0.2 or newer) and `GET_PERSONALIZATION`. A terminated card
-   is refused. Unless `--yes`, what is about to happen is shown on stderr and
+2. `GET_VERSION` (0.2 or newer) and `GET_PERSONALIZATION` (with P1 `02`: an
+   applet 0.5 card answers the wide 224-byte layout, which has room for a
+   P-384 issuer key and certificate; an older applet ignores P1 and answers
+   159 bytes, and the two are told apart by length). A terminated card is
+   refused, and so is an applet older than 0.5 when the issuer key is P-384,
+   before anything is written to the card or the bridge. Unless `--yes`, what is about to happen is shown on stderr and
    confirmed (the usual rule: on testnet without a prompt, elsewhere only from
    a terminal or with `--yes`): it writes a certificate on the bridge and
    personalizes the card, neither of which can be undone.
-3. `INITIALIZE` (unless done: the card generates its id, P-256 key and Stellar
-   key), then the card id and key are read.
+3. `INITIALIZE` (unless done: the card generates its id, its P-256 key, its
+   Stellar key and, applet 0.5 on a platform with P-384, its P-384
+   authentication key), then the card id and key are read.
 4. SCP03 (C-MAC, C-DEC, R-MAC, R-ENC) on the card's own keys, derived from the
    key master key as the reference tool derives them. A card still on its
    transport keys (the GP default keys, or `$IMPALA_SCP03_TRANSPORT_KEYS`) is
@@ -457,17 +499,37 @@ In order, each step idempotent:
    from an earlier run that stopped before `PERSONALIZE` is retried once with
    `recertify`). The certificate is checked against `GET /card-issuer`, against
    a card bound to its program at install, and verified under the issuer key
-   over the CERT message **before anything is sent to the card**.
-6. `PERSONALIZE` identity, issuer key (skipped for a card bound at install),
-   certificate; `PROVISION_PIN` master then user; the read-back must show
-   personalized, PIN-provisioned and not on default keys.
-7. The record is built from what the card reports now. The card's Stellar key
+   over the CERT message **before anything is sent to the card**. The
+   certificate follows the issuer's curve: version byte `01`, SHA-256 and at
+   most 72 bytes under a P-256 key; version byte `02`, SHA-384 and at most
+   104 bytes under a P-384 key (the certified key is the card's P-256 key in
+   both). The answer's `cert_version` and `issuer_alg`, when the bridge sends
+   them, must agree with the key.
+6. `PERSONALIZE` identity, issuer key (65 or 97 bytes; skipped for a card
+   bound at install), certificate; `PROVISION_PIN` master then user; the
+   read-back must show personalized, PIN-provisioned and not on default keys.
+   A card on a platform without P-384 refuses a P-384 issuer key (`623D`):
+   it cannot be issued under one, and is left unpersonalized.
+7. The record is built from what the card reports now: `GET_STELLAR_KEY`,
+   `GET_AUTH_KEY` (applet 0.5: the key with its binding signature, then the
+   proof signature; a card that answers `623D` has no such key and is not
+   asked for the proof), the ids and the P-256 key. The card's Stellar key
    is registered (`PUT /card/stellar-key`, holder) after both cross-signatures
    verify here; a refusal is not fatal: the card is issued and signs in with
    the legacy challenge until a re-run registers it (the record says so).
+8. The card's P-384 authentication key is registered the same way
+   (`PUT /card/auth-key`, holder: the 97-byte key and its two
+   cross-signatures, `"IMPALA-AKEY:" ‖ 01 ‖ account ‖ card id ‖ P-384 key`
+   signed by the P-256 key and `"IMPALA-AKEY:" ‖ 02 ‖ account ‖ card id ‖
+   P-256 key` signed by the P-384 key, both verified here before they are
+   sent). A refusal is not fatal either: the card signs in with both keys and
+   the bridge goes by the P-256 one until the authentication key is
+   registered, so the card is issued and not locked out; a re-run repeats the
+   step. Once it is registered the bridge verifies the card's sign-ins and PIN
+   proofs under the P-384 key only.
 
 A personalized card changes nothing on the card: a re-run prints its record
-(`already-issued`) and repeats only the Stellar key registration, which the
+(`already-issued`) and repeats only the two key registrations, which the
 bridge answers with success, so a run whose last step was lost is finished.
 A card personalized without its PINs (a run that stopped before
 `PROVISION_PIN`; under ENFORCE such a card cannot sign) gets its PINs, after
@@ -490,8 +552,13 @@ the bridge) and no `--terminate`; use `impala-card/tools/issue` for those.
 `program_id`, `currency`, `cert_id`, `applet`, `applet_hash`, `cap_sha256`
 (with `--cap`), `issuer_version` (omitted when nothing was certified),
 `stellar_key` (`{address, engine, registered, note}`, `note` only when not
-registered; `null` for a card without one) and `status` (`issued` or
-`already-issued`).
+registered; `null` for a card without one), `status` (`issued` or
+`already-issued`) and, appended with applet 0.5, `issuer_alg` (`p256` or
+`p384`: the curve of the issuer key the card reports; omitted when the card
+is not bound) and `auth_key` (`{alg, public_key, registered, note}`: the
+card's P-384 authentication key, 194 hex characters in full, `note` only when
+not registered; `null` for a card without one). `card info --json` gains the
+same `issuer_alg` and an `auth_key` of `{alg, public_key, bound}`.
 
 The cardholder PIN commands (applet 0.4, a provisioned PIN):
 
@@ -517,6 +584,17 @@ refuses unless `--rotate`, and a rotation needs the typed phrase
 in for it) and sends the active fingerprint as a compare-and-set. A rotation
 invalidates the program key on every card until each is re-personalized and
 re-certified. Read [`docs/runbooks/card-issuer.md`](../docs/runbooks/card-issuer.md).
+
+`--alg p256|p384` chooses the key's curve (default `p256`). A P-384 key signs
+version-2 certificates, which only applet 0.5 cards on a platform with P-384
+verify: generate one for a program whose cards are all such cards. Moving a
+program from a P-256 key to a P-384 key is an ordinary rotation
+(`--rotate --alg p384`), with the same phrase. The curve is sent as `alg` when
+the flag is given; without it the request is the one every bridge has taken
+and the bridge's default (P-256) applies. `card issuer show` and the generate
+answer print the curve. A bridge older than P-384 issuer keys ignores `alg`
+and generates a P-256 key: the command then prints the key and exits 1, saying
+which curve the active key has.
 
 ## Output and exit codes
 
@@ -547,8 +625,9 @@ a refused connection, an unreadable answer — name the request instead:
   (one line each, in the order the command asks).
 - **`card setup` checks before it writes.** Every secret, both tokens and the
   card program are checked before the card is touched; the certificate is
-  verified here before the card sees it; the card's Stellar key signatures are
-  verified before the bridge does. No secret, token, PIN or key is printed;
+  verified here before the card sees it; the cross-signatures of the card's
+  Stellar key and of its P-384 authentication key are verified before the
+  bridge does. No secret, token, PIN or key is printed;
   the record carries ids and public keys only.
 - **What `card setup` proves, and what it takes the card's word for.** The
   secure channel proves the card holds the keys (its cryptogram is checked
@@ -579,9 +658,13 @@ a refused connection, an unreadable answer — name the request instead:
   extensions, autofill and session restore. Here a secret comes from a file,
   stdin, or a no-echo prompt.
 - **A device key is a possession factor, nothing more.** `mfa device enroll`
-  generates a P-256 key on this machine and keeps it `0600` under
+  generates a key on this machine (by default hybrid: ECDSA P-384 and
+  ML-DSA-65) and keeps it `0600` under
   `$IMPALA_CONFIG_DIR/device-keys/`, one file per (endpoint, account); a file
-  is never used for another pair. Anyone who can read the file holds the
+  is never used for another pair, and never under a suite other than the one
+  recorded in it (a file naming a suite this version does not know is
+  refused). A hybrid key is still a software key: both halves are in that
+  file. Anyone who can read the file holds the
   factor. It is declared to the bridge as `platform: impalactl`,
   `user_verification: none`: never biometric.
 - **The TOTP URI is shown once.** `mfa totp enroll` prints the `otpauth://`
@@ -619,7 +702,7 @@ SCP03 card side, the applet's status words and gates), which the error paths
 and the interrupted states run against. And `card setup` replays sessions
 recorded off the wire between the reference issuance tool and the real applet
 on jcardsim (`internal/card/testdata/`, a JavaCard 3.0.5 and a JavaCard 3.2
-card): every command must equal the recorded one, byte for byte and in order.
+card, under a P-256 issuer and under a P-384 one): every command must equal the recorded one, byte for byte and in order.
 That is what keeps the two tools one ceremony. When the ceremony or the
 applet's version changes, record them again
 (`internal/card/testdata/record.sh`; see the README there).

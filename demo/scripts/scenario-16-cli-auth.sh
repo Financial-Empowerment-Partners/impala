@@ -129,7 +129,9 @@ IMPALA_PASSWORD="$IMPALA_BENEFICIARY_PASSWORD" ctl_b login --username "$PAYALA_B
 check_jq "a password session starts single-factor (amr = [pwd])" '.amr == ["pwd"] and .mfa == false' "$(amr_of "$CFG_B")"
 enr="$(ctl_b mfa device enroll --label "demo cli" --json 2>/dev/null || echo '{}')"
 KEY_ID="$(printf '%s' "$enr" | jq -r '.key_id // empty')"; [ -n "$KEY_ID" ] && KEY_LIVE=1
-check "impalactl mfa device enroll registers a P-256 key for this machine (key id $KEY_ID)" [ -n "$KEY_ID" ]
+check "impalactl mfa device enroll registers a device key for this machine (key id $KEY_ID)" [ -n "$KEY_ID" ]
+check_jq "the key is a hybrid by default: ECDSA P-384 and ML-DSA-65, both required (the bridge lists its suite as p384-mldsa65)" \
+  "[.[] | select(.key_id==\"$KEY_ID\" and .alg==\"p384-mldsa65\")] | length == 1" "$(ctl_b mfa device list --json 2>/dev/null || echo '[]')"
 KEY_FILE="$(find "$CFG_B/device-keys" -type f 2>/dev/null | head -n1 || true)"
 KEY_MODE="$( { [ -n "$KEY_FILE" ] && file_mode "$KEY_FILE"; } || echo '?')"
 check "the private key stays on this machine, in a file only its owner can read (mode $KEY_MODE)" [ "$KEY_MODE" = 600 ]

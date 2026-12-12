@@ -226,6 +226,19 @@ pub const DEFAULT_GITHUB_OAUTH_TOKEN_URL: &str = "https://github.com/login/oauth
 /// transfer signature.
 pub const CARD_AUTH_DOMAIN_PREFIX: &[u8; 12] = b"IMPALA-AUTH:";
 
+/// Card authentication-key cross-signature domain prefix (applet 0.5,
+/// `docs/pqc-p384.md` §4.3). ASCII "IMPALA-AKEY:" — 12 bytes. Must match
+/// `AKEY_DOMAIN_TAG` in the applet. Kind `0x01` is the message the card's
+/// P-256 key signs (it names the P-384 key), `0x02` the one the P-384 key
+/// signs (it names the P-256 key).
+pub const CARD_AKEY_DOMAIN_PREFIX: &[u8; 12] = b"IMPALA-AKEY:";
+pub const CARD_AKEY_KIND_BINDING: u8 = 0x01;
+pub const CARD_AKEY_KIND_PROOF: u8 = 0x02;
+/// `tag(12) ‖ kind(1) ‖ accountId(16) ‖ cardId(16) ‖ authPub(97)`.
+pub const CARD_AKEY_A_LEN: usize = 142;
+/// `tag(12) ‖ kind(1) ‖ accountId(16) ‖ cardId(16) ‖ ecPub(65)`.
+pub const CARD_AKEY_B_LEN: usize = 110;
+
 /// Card PIN-proof signed-message domain prefix (pinned cross-stream contract).
 ///
 /// ASCII "IMPALA-APIN:" — 12 bytes. Must match `AUTH_PIN_DOMAIN_TAG` in the
@@ -246,6 +259,10 @@ pub const DEVICE_KEY_DOMAIN_PREFIX: &[u8; 12] = b"IMPALA-DKEY:";
 
 /// Device-key assertion version byte and purposes.
 pub const DEVICE_KEY_VERSION: u8 = 0x01;
+/// Version byte of the assertion every suite but P-256 signs: the layout
+/// that names the suite (`mfa::build_device_assertion_message`,
+/// `docs/pqc-p384.md` §3.2).
+pub const DEVICE_KEY_VERSION_SUITED: u8 = 0x02;
 pub const DEVICE_KEY_PURPOSE_ENROLL: u8 = 0x01;
 pub const DEVICE_KEY_PURPOSE_STEP_UP: u8 = 0x02;
 pub const DEVICE_KEY_PURPOSE_CARD_SIGN_IN: u8 = 0x03;
@@ -263,8 +280,14 @@ pub const CARD_CHALLENGE_TTL_SECS: usize = 60;
 /// each with its own TTL. Issuance beyond the cap evicts the oldest.
 pub const CARD_CHALLENGE_MAX_OUTSTANDING: usize = 5;
 
-/// Maximum DER-encoded ECDSA P-256 signature length in bytes (144 hex chars).
+/// Maximum DER-encoded ECDSA P-256 signature length in bytes (144 hex chars):
+/// the transfer protocol's slot and the Stellar-key binding signature.
 pub const CARD_SIGNATURE_MAX_BYTES: usize = 72;
+
+/// Longest P-384 card signature on the wire (`signature_p384`,
+/// `pin_proof_p384`): DER ECDSA P-384, 208 hex chars, what an applet 0.5
+/// card's authentication key produces (`SIGN_AUTH_384`).
+pub const CARD_AUTH_SIGNATURE_MAX_BYTES: usize = 104;
 
 /// Digits in an SMS notification-enrollment verification code.
 ///
@@ -386,8 +409,12 @@ pub const MFA_CHALLENGE_BYTES: usize = 32;
 pub const MFA_CHALLENGE_TTL_SECS: usize = 120;
 pub const MFA_CHALLENGE_MAX_OUTSTANDING: usize = 3;
 
-/// A device-key assertion / PIN proof reuses the card-signature size bound.
-pub const DEVICE_SIGNATURE_MAX_BYTES: usize = 72;
+/// The longest signature any MFA factor presents: a device-key assertion
+/// under the largest suite (`p384-mldsa87`: a 2-byte length, a DER P-384
+/// signature and an ML-DSA-87 signature). Pinned against
+/// `sigsuite::ALL_SUITES` by a test; each verifier then applies its own
+/// suite's exact bound.
+pub const DEVICE_SIGNATURE_MAX_BYTES: usize = 2 + 104 + 4627;
 
 /// Default `MFA_MAX_AGE_SECS`: how long a multi-factor verification keeps a
 /// session multi-factor before a step-up is needed (12 h).
@@ -1444,8 +1471,13 @@ pub const CARD_CERT_DOMAIN_PREFIX: &[u8; 12] = b"IMPALA-CERT:";
 /// ‖ programId(16) ‖ signable(60)` (89 bytes), never the bare signable.
 #[allow(dead_code)] // consumed by offline issuance/redemption (lane C2); pinned by tests now
 pub const CARD_XFER_DOMAIN_PREFIX: &[u8; 12] = b"IMPALA-XFER:";
-/// CERT message version byte.
+/// CERT message version byte under a P-256 issuer key.
 pub const CARD_CERT_VERSION: u8 = 0x01;
+/// CERT message version byte under a P-384 issuer key (043,
+/// `docs/pqc-p384.md` §5.2): the same layout, signed ECDSA P-384 / SHA-384.
+/// The version follows the issuer key's curve and nothing else
+/// (`offline::issuer::IssuerAlg::cert_version`).
+pub const CARD_CERT_VERSION_P384: u8 = 0x02;
 /// XFER message version byte (`format_version = 1` means the tagged message).
 #[allow(dead_code)] // consumed by offline issuance/redemption (lane C2); pinned by tests now
 pub const CARD_TRANSFER_PROTOCOL_VERSION: u8 = 0x01;
@@ -1507,8 +1539,11 @@ pub const SEP10_AUTH_PATH: &str = "/auth/sep10";
 pub const SEP10_LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "10.0.2.2"];
 /// Longest home domain (`host[:port]`): `"<home> auth"` must fit in 64 bytes.
 pub const SEP10_HOME_DOMAIN_MAX_LEN: usize = 59;
-/// Body limit and deadline of the public SEP-10 sub-router.
-pub const SEP10_BODY_LIMIT_BYTES: usize = 16 * 1024;
+/// Body limit and deadline of the public SEP-10 sub-router. 24 KiB: the
+/// longest `transaction` (8192 characters) beside the largest device-key
+/// assertion a sign-in can carry (`p384-mldsa87`, 9466 hex characters) and a
+/// P-384 PIN proof; pinned by a test in `mfa`.
+pub const SEP10_BODY_LIMIT_BYTES: usize = 24 * 1024;
 pub const SEP10_TIMEOUT_SECS: u64 = 10;
 /// Longest accepted `transaction` field (base64 characters).
 pub const SEP10_TRANSACTION_MAX_CHARS: usize = 8192;

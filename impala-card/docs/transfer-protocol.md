@@ -28,6 +28,11 @@ orthogonal flags: programBound, scp03KeysCustom, pinProvisioned, provisioningEnf
 
 `GET_PERSONALIZATION` (0x34) returns 159 bytes:
 `state(1) ‖ flags(1) ‖ programId(16) ‖ currency(4) ‖ issuerPubKey(65, zeros unless set) ‖ certificate(72B slot)`.
+With P1 = `0x02`, applet 0.5 returns the wide layout instead, 224 bytes:
+`state(1) ‖ flags(1) ‖ programId(16) ‖ currency(4) ‖ issuerAlg(1: 0x00 none, 0x01 P-256, 0x02 P-384) ‖ issuerPubKey(97B slot, left-aligned, zero-padded) ‖ certificate(104B slot)`.
+It is the only layout that shows a P-384 issuer (§2.1): in the 159 bytes the
+issuer key and certificate of such a card read as zeros. An applet before 0.5
+ignores P1 and answers 159 bytes, so a client tells the two by length.
 State byte: `0xFF` terminated, else `0x02` personalized, else `0x01` initialized,
 else `0x00` blank. Flags bits: 0 initialized, 1 programBound, 2 personalized,
 3 SCP03 keys are the GP defaults (`!scp03KeysCustom`), 4 pinProvisioned,
@@ -52,6 +57,24 @@ Signature: ECDSA secp256r1 / SHA-256, DER 8..72 bytes, carried zero-padded in a
 cardId — every field is reconstructible by a receiving card from its own
 `programId`, the signable's sender and currency, and the tail pubkey, so the
 slot carries only the signature. `cert_id := SHA-256(CERT message)`.
+
+### 2.1 P-384 issuers (applet 0.5)
+
+The issuer key is P-256 or P-384 (`docs/pqc-p384.md` §5 in the repository
+root). The curve of the key decides the certificate, and nothing else does:
+
+| Issuer key | `CERT_VERSION` (offset 12) | Signature | DER | Slot |
+|---|---|---|---|---|
+| P-256, 65 bytes | `0x01` | ECDSA secp256r1 / SHA-256 | 8..72 | 72 |
+| P-384, 97 bytes | `0x02` | ECDSA secp384r1 / SHA-384 | 8..104 | 104 |
+
+The message is the same 114 bytes but for the version byte, the certified key
+is the card's P-256 key in both (a receiver verifies the sender's certificate
+inside one short APDU, and a P-384 subject key would not fit), and `cert_id`
+is SHA-256 of the message in both. A card rebuilds the message with the
+version of its own issuer, so a version-1 certificate never verifies under a
+P-384 issuer nor a version-2 one under a P-256 issuer. A card takes a P-384
+issuer key only if its platform has P-384 (`0x623D` otherwise).
 
 **Custody.** The program (issuer) key never lives on a card or terminal. It is
 install-only on the bridge (`/admin/keys*`, fingerprint-only responses); a
@@ -92,6 +115,14 @@ signable replays the cached response — no second debit, no PIN check, no
 PIN-less budget burn (torn-response recovery); the anchor is the last committed
 signable.
 
+Under a P-384 issuer (§2.1) the certificate slot is 104 bytes: the response is
+241 bytes (`[137..241)` card certificate slot) and the envelope
+`signable(60) ‖ response(241)` = 301 bytes. The transfer signature and the
+card pubkey are P-256 as ever. `VERIFY_TRANSFER_V2` takes the tail in the size
+of the receiving card's own issuer, 209 or 241 bytes, and answers `0x6C02` to
+the other: cards of a P-256 issuer and cards of a P-384 issuer do not transact
+with each other, exactly as cards of two different issuer keys never did.
+
 `VERIFY_TRANSFER_V2` (0x31) accepts a credit only after: the sender is not this
 card (`0x6231`); the recipient is this card (`0x6232`); the currency matches
 (`0x6229`); the amount is non-zero (`0x6239`); the receive counter passes §6;
@@ -114,6 +145,12 @@ phoneId `0`, counter `1`.
 - `transfer_id` = SHA-256(XFER) = `6b3c272189bde62d55636e21b345929c1c077d008bb533af44f813adf56b67b9`
 - `cert_id` = SHA-256(CERT) = `82cb580b058873f2554b100cfee07bc7ef7fa5def3ddc477e333f2f60258b77b`
 
+The same certificate from a P-384 issuer (§2.1: version `0x02`, every other
+byte equal):
+
+- CERT message v2 (114 B): `494d50414c412d434552543a02a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00112233445566778899aabbccddeeff55534443046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5`
+- `cert_id` = SHA-256(CERT v2) = `4920434f5a147ce4560b8498ab845d06e1692c02bad40483e8e94f864b880f4c`
+
 ## 5. Personalization ceremony
 
 `PERSONALIZE` (CLA 0x84, INS 0x72, P2 = 0x00) runs over an SCP03 channel that
@@ -123,8 +160,8 @@ must carry C-DEC (`0x6982` otherwise) and must not be on the GP default keys
 | P1 | Part | Plaintext | Lc |
 |---|---|---|---|
 | `0x01` | A identity | `accountId(16) ‖ currency(4) ‖ programId(16) ‖ initialReceiveCounter(4)` | 40 |
-| `0x02` | B issuer key | `issuerPubKey(65)` = `04‖X‖Y` (omitted when program-bound at install) | 65 |
-| `0x03` | C certificate | DER ECDSA signature over the §2 CERT message | 8..72 |
+| `0x02` | B issuer key | `issuerPubKey` = `04‖X‖Y`: 65 bytes (P-256) or 97 (P-384, §2.1; `0x623D` on a card without P-384) (omitted when program-bound at install) | 65 or 97 |
+| `0x03` | C certificate | DER ECDSA signature over the §2 CERT message of the issuer's version | 8..72, or 8..104 under a P-384 issuer |
 
 Part C verifies the certificate over the staged identity and the card's own
 public key, under the staged issuer key (or the install-bound key), then commits
@@ -134,8 +171,17 @@ one transaction. A tear before commit leaves the card unpersonalized and the
 ceremony re-runs from part A. Idempotency anchor: `personalized` (a second
 ceremony → `0x6235`).
 
+Before it commits, part C also makes the cross-signatures of the card's other
+keys over the identity it is about to commit: the Stellar key's
+(`docs/sep10-card-keys.md`) and, on applet 0.5 with P-384, the authentication
+key's (`"IMPALA-AKEY:"`, `docs/pqc-p384.md` §4.3). They are stored outside the
+transaction and read back (`GET_STELLAR_KEY`, `GET_AUTH_KEY`) only once
+`personalized` is set, so a torn ceremony never shows a half-bound key.
+
 Install-parameter TLV (`gp --params`):
-`[0x01][flags] [ENC16 MAC16 DEK16 if 0x02] [masterPIN8 userPIN4 if 0x04] [programId16 ‖ issuerPubKey65 if 0x08]`.
+`[0x01][flags] [ENC16 MAC16 DEK16 if 0x02] [masterPIN8 userPIN4 if 0x04] [programId16 ‖ issuerPubKey65 if 0x08]`
+(`issuerPubKey97` for a P-384 issuer: the block is then 113 bytes, and the
+install fails with `0x623D` on a card without P-384).
 Flag `0x08` (program bind) **requires** `0x02` (a bound card must never run on
 default keys). Any SCP03 key equal to the GP default (`0x40..0x4F`) fails the
 install (`0x6684`); a zero `programId` or a non-`0x04` issuer key fails
@@ -145,7 +191,9 @@ Full issuance ceremony: install (flags `0x0B` = ENFORCE|KEYS|PROGRAM, or `0x03`
 then bind with part B) → INITIALIZE → read cardId + card pubkey → rotate to
 per-card keys via APPLET_UPDATE seq 0x0001 → issuer HSM signs the CERT →
 PERSONALIZE A[,B],C over the per-card channel → PROVISION_PIN (lifts ENFORCE) →
-`GET_PERSONALIZATION` read-back → register with the bridge.
+`GET_PERSONALIZATION` read-back → register with the bridge, then the card's
+Stellar key (`PUT /card/stellar-key`) and its P-384 authentication key
+(`PUT /card/auth-key`), each with the two cross-signatures part C made.
 
 *Honesty statements:* the default-keys flag is a policy tripwire, not a
 cryptographic barrier — whoever holds the current SCP03 keys can rotate them;
@@ -268,6 +316,7 @@ flows against a 0.1 card.
 | Transfer to self, currency mismatch and zero amount are refused on both sides | C6, C7, C8 |
 | An unpersonalized card signs and credits nothing | C9 |
 | The 209-byte response is zero-padded and carries the certificate | C10 |
+| Under a P-384 issuer: personalization with a version-2 certificate, a certified card-to-card transfer with the 241-byte tail, refusal across issuer curves, both `GET_PERSONALIZATION` layouts | `P384InteropTest` |
 | Two cards conserve value across a round-trip | C13 |
 | Counter replay/stale/jump are rejected; gaps accepted | K1, K2 |
 | Zero/negative counters are never accepted; the sender refuses to sign them | K3 |

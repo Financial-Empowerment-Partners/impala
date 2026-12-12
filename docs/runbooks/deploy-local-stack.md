@@ -4,7 +4,7 @@
 reproducing a bug, people rehearsing an operation before doing it for real.
 
 **Prerequisites:** Docker with Compose v2; `just` (optional but assumed below);
-Go 1.26+ for `impalactl`. No AWS account, no Vault licence, no Stellar funds
+Go 1.27+ for `impalactl`. No AWS account, no Vault licence, no Stellar funds
 beyond testnet friendbot.
 
 **What you get:** a bridge on `:8080`, the admin UI on `:3000`, Postgres,

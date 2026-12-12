@@ -38,7 +38,10 @@ class ImpalaCardSessionTest {
         assertEquals(identity.cardUuid.replace("-", ""), identity.wireCardId)
         assertEquals(130, identity.pubKeyHex.length)
         assertTrue(identity.isPersonalized)
-        assertEquals("0.4", identity.versionString)
+        assertEquals("0.5", identity.versionString)
+        // applet 0.5 on a platform with P-384: the identity carries the authentication key, bound at personalization
+        assertEquals(194, identity.authPubKeyHex!!.length)
+        assertTrue(identity.authKey!!.isBound)
     }
 
     @Test
@@ -129,7 +132,8 @@ class ImpalaCardSessionTest {
         card.bibo.debugTrace = { cmd, _ -> ins += cmd[1].toInt() and 0xFF }
         val session = ImpalaCardSession.fromBibo(card.bibo, readOnly = true)
         assertTrue(offMain { session.identity }.isPersonalized)
-        assertEquals(setOf(0x64, 0x1E, 0x24, 0x34), ins.toSet())
+        // GET_VERSION, GET_PERSONALIZATION, GET_USER_DATA, GET_EC_PUB_KEY, then GET_AUTH_KEY (key, proof) on applet 0.5
+        assertEquals(listOf(0x64, 0x34, 0x1E, 0x24, 0x3C, 0x3C), ins)
         val (_, recorded) = session.recordingExchanges { offMain { session.sdk.getBalance() } }
         assertEquals(listOf("GET_BALANCE"), recorded.map { it.insName })
     }

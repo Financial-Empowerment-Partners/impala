@@ -7,7 +7,8 @@ import (
 	"github.com/stellar/go-stellar-sdk/amount"
 )
 
-// ValidateAmount checks that s is a well-formed, strictly positive XLM amount.
+// ValidateAmount checks that s is a well-formed, strictly positive amount of
+// XLM or of an issued asset (both carry seven decimal places).
 //
 // It mirrors the parsing the SDK applies when building an operation, but runs
 // up front so the CLI can reject bad input (whitespace, non-numeric, zero, or

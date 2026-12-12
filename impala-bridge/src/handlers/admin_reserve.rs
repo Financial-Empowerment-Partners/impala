@@ -445,8 +445,14 @@ pub async fn create_entry(
 /// `GET /admin/exchange-reserve/entries` — paginated journal.
 #[derive(Debug, serde::Deserialize)]
 pub struct ReserveEntryListQuery {
-    #[serde(flatten)]
-    pub page: PaginationParams,
+    // Declared here, not through `#[serde(flatten)] PaginationParams`: a
+    // flattened struct is fed the query string's values as strings, and
+    // "1" does not deserialize into a u64, so every request that named a
+    // page was a 400 (the dashboard always names one).
+    #[serde(default = "crate::models::default_page")]
+    pub page: u64,
+    #[serde(default = "crate::models::default_per_page")]
+    pub per_page: u64,
     #[serde(default)]
     pub currency: Option<String>,
     #[serde(default)]
@@ -467,7 +473,11 @@ pub async fn list_entries(
             )));
         }
     }
-    let (per_page, offset) = q.page.clamped();
+    let (per_page, offset) = PaginationParams {
+        page: q.page,
+        per_page: q.per_page,
+    }
+    .clamped();
 
     let mut where_sql = String::from("WHERE true");
     if q.currency.is_some() {
@@ -502,6 +512,7 @@ pub async fn list_entries(
     let list_sql = format!(
         "SELECT entry_id, currency, kind, delta, held_delta, balance_after, held_after, \
                 order_id, diverted_provider, stellar_tx_hash, admin_account_id, note, \
+                sender_address, sender_muxed, \
                 to_char(created_at AT TIME ZONE 'UTC', '{ts}') AS created_at \
          FROM conversion_reserve_entry {w} \
          ORDER BY created_at DESC, entry_id DESC LIMIT $1 OFFSET $2",
@@ -581,7 +592,11 @@ pub async fn list_refunds(
             )));
         }
     }
-    let (per_page, offset) = q.page.clamped();
+    let (per_page, offset) = PaginationParams {
+        page: q.page,
+        per_page: q.per_page,
+    }
+    .clamped();
     let where_sql = if q.status.is_some() {
         "WHERE status = $3"
     } else {
@@ -2683,5 +2698,39 @@ mod tests {
     fn suggested_topup_never_negative() {
         let f = forecast_with(&[10, 10], 1_000_000, 30);
         assert_eq!(f.suggested_topup_minor, 0);
+    }
+    /// The reserve's list queries must parse the query strings the dashboard
+    /// sends. A `#[serde(flatten)]` paging struct did not: its numbers reach
+    /// the visitor as strings, so `?page=1` was a 400 on the journal and the
+    /// refunds list. Parsed through axum's own extractor, as a request is.
+    #[test]
+    fn list_queries_accept_paging_parameters() {
+        fn parse<T: serde::de::DeserializeOwned>(query: &str) -> Result<T, String> {
+            let uri: axum::http::Uri = format!("/x?{}", query).parse().unwrap();
+            Query::<T>::try_from_uri(&uri)
+                .map(|Query(q)| q)
+                .map_err(|e| e.to_string())
+        }
+        let q: ReserveEntryListQuery =
+            parse("page=3&per_page=10&kind=dust_deposit&currency=XLM").expect("journal query");
+        assert_eq!((q.page, q.per_page), (3, 10));
+        assert_eq!(q.kind.as_deref(), Some("dust_deposit"));
+        assert_eq!(q.currency.as_deref(), Some("XLM"));
+        // Defaults when the caller names neither.
+        let q: ReserveEntryListQuery = parse("").expect("bare journal query");
+        assert_eq!(
+            (q.page, q.per_page),
+            (
+                crate::models::default_page(),
+                crate::models::default_per_page()
+            )
+        );
+        let q: crate::models::ReserveRefundListQuery =
+            parse("page=2&per_page=5&status=queued").expect("refund query");
+        assert_eq!((q.page, q.per_page), (2, 5));
+        assert_eq!(q.status.as_deref(), Some("queued"));
+        // Junk is still refused, never defaulted.
+        assert!(parse::<ReserveEntryListQuery>("page=abc").is_err());
+        assert!(parse::<ReserveEntryListQuery>("page=-1").is_err());
     }
 }

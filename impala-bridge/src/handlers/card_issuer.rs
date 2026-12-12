@@ -12,12 +12,12 @@ use uuid::Uuid;
 use crate::error::AppError;
 
 /// Active key + program identity, or `None` when no key is active.
-pub(crate) const CARD_ISSUER_PUBLIC_SQL: &str = "SELECT k.version, k.public_key_hex, \
+pub(crate) const CARD_ISSUER_PUBLIC_SQL: &str = "SELECT k.version, k.alg, k.public_key_hex, \
      k.fingerprint, p.redemption_uuid, p.program_id FROM card_issuer_key k \
      CROSS JOIN offline_policy p WHERE k.state = 'active' AND p.id";
 
 pub async fn get_card_issuer(Extension(pool): Extension<PgPool>) -> Result<Json<Value>, AppError> {
-    type Row = (i32, String, String, Option<Uuid>, Option<Vec<u8>>);
+    type Row = (i32, String, String, String, Option<Uuid>, Option<Vec<u8>>);
     let row: Option<Row> = sqlx::query_as(CARD_ISSUER_PUBLIC_SQL)
         .fetch_optional(&pool)
         .await
@@ -26,10 +26,20 @@ pub async fn get_card_issuer(Extension(pool): Extension<PgPool>) -> Result<Json<
             AppError::InternalError("Database error".to_string())
         })?;
     Ok(Json(match row {
-        Some((version, public_key_hex, fingerprint, Some(redemption_uuid), Some(program_id))) => {
+        Some((
+            version,
+            alg,
+            public_key_hex,
+            fingerprint,
+            Some(redemption_uuid),
+            Some(program_id),
+        )) => {
             json!({
                 "configured": true,
                 "version": version,
+                // `p256` or `p384` (043): which PERSONALIZE part B length and
+                // which CERT version a terminal uses.
+                "alg": alg.trim(),
                 "public_key_hex": public_key_hex.trim(),
                 "fingerprint": fingerprint,
                 "redemption_uuid": redemption_uuid.to_string(),

@@ -30,11 +30,13 @@ import (
 // SDK's Account type with the sequence intact. On the wire the sequence is
 // a JSON string; a fixture sending a number would describe a Horizon that
 // does not exist. data carries SEP-0029 style entries (base64 values).
-func submitAccountJSON(t *testing.T, address string, sequence int64, data map[string]string) string {
+func submitAccountJSON(t *testing.T, address string, sequence int64, data map[string]string, trustlines ...map[string]any) string {
 	t.Helper()
 	if data == nil {
 		data = map[string]string{}
 	}
+	balances := append([]map[string]any{}, trustlines...)
+	balances = append(balances, map[string]any{"balance": "100.0000000", "asset_type": "native"})
 	m := map[string]any{
 		"id":                   address,
 		"account_id":           address,
@@ -44,7 +46,7 @@ func submitAccountJSON(t *testing.T, address string, sequence int64, data map[st
 		"last_modified_time":   "2026-08-30T14:02:11Z",
 		"thresholds":           map[string]int{"low_threshold": 0, "med_threshold": 0, "high_threshold": 0},
 		"flags":                map[string]bool{"auth_required": false, "auth_revocable": false, "auth_immutable": false, "auth_clawback_enabled": false},
-		"balances":             []map[string]string{{"balance": "100.0000000", "asset_type": "native"}},
+		"balances":             balances,
 		"signers":              []map[string]any{{"key": address, "weight": 1, "type": "ed25519_public_key"}},
 		"data":                 data,
 		"num_sponsoring":       0,
@@ -59,7 +61,8 @@ func submitAccountJSON(t *testing.T, address string, sequence int64, data map[st
 	if err := json.Unmarshal(raw, &acct); err != nil {
 		t.Fatalf("account record does not round-trip through the SDK type (dishonest fixture): %v\n%s", err, raw)
 	}
-	if acct.AccountID != address || acct.Sequence != sequence || len(acct.Data) != len(data) {
+	if acct.AccountID != address || acct.Sequence != sequence || len(acct.Data) != len(data) ||
+		len(acct.Balances) != len(balances) {
 		t.Fatalf("account round-trip mismatch:\n%s", raw)
 	}
 	return string(raw)
@@ -205,6 +208,13 @@ type submitHarness struct {
 
 func newSubmitHarness(t *testing.T, destData map[string]string, respond submitResponder) *submitHarness {
 	t.Helper()
+	return newSubmitHarnessWith(t, destData, nil, respond)
+}
+
+// newSubmitHarnessWith is newSubmitHarness with trustlines on the destination
+// account (see trustlineJSON), for payments of issued assets.
+func newSubmitHarnessWith(t *testing.T, destData map[string]string, destTrustlines []map[string]any, respond submitResponder) *submitHarness {
+	t.Helper()
 	src, err := wallet.Generate()
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
@@ -220,7 +230,7 @@ func newSubmitHarness(t *testing.T, destData map[string]string, respond submitRe
 		w.Header().Set("Content-Type", "application/hal+json")
 		fmt.Fprint(w, srcBody)
 	})
-	dstBody := submitAccountJSON(t, h.dest, 7, destData)
+	dstBody := submitAccountJSON(t, h.dest, 7, destData, destTrustlines...)
 	h.f.handle("GET /accounts/"+h.dest, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/hal+json")
 		fmt.Fprint(w, dstBody)

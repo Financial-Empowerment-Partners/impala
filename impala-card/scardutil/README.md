@@ -73,6 +73,18 @@ behind the card's Stellar key.
 | `impala.platform=jc305-no-xy` | default CAP on a 3.0.5 card without the engine's ECDH | `0109`, `623C`: a legacy card | step 19 fails ("expected data containing 0189"), which is the fleet finding |
 | `impala.platform=jc305` with `impala.ed25519=native` | a CAP the hardware does not load | none: the simulator exits, naming what the CAP imports and what the card has | "the simulator exited before connecting" |
 
+The table is that run, of the sequence as it was then. The sequence has since
+gained the applet 0.4 and 0.5 steps (33 numbered steps, 30 of them APDUs):
+the two answers above are now steps 24 and 25, and steps 27 to 29 are the
+P-384 check added with applet 0.5 (`GET_USER_VERIFICATION` answering
+`01080500`, then both parts of `GET_AUTH_KEY` answering `9000`). The current
+file has not been run through scardutil; `DispatchSequenceTest`
+(`sdk/src/jvmTest`) replays its APDU steps on the same simulated card models
+in every build: `jc305` with the default CAP and `jc32` with the native CAP
+answer every step as written, `jc305-no-p384` and `jc32-no-p384` differ in
+steps 27 to 29 only (`01000500`, `623D`, `623D`: a card without an
+authentication key), and `jc305-no-xy` in steps 24 and 25 only.
+
 The lesser card models exist so that a finding on a physical card can be
 recognised: a card that answers like `jc305-no-xy` cannot run the engine of
 `ImpalaApplet.cap`, and the record of that run is what

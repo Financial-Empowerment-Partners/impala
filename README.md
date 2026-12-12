@@ -4,6 +4,17 @@
 
 This project made possible through a generous grant from the <a href="https://communityfund.stellar.org/"><b>Stellar Community Fund</b></a>.
 
+> ### Post-quantum readiness
+>
+> Impala's authentication keys are moving off ECDSA P-256, ahead of NIST's schedule for all elliptic-curve signatures (deprecated after 2030, disallowed after 2035; IR 8547, October 2026).
+>
+> - **Hybrid post-quantum device keys.** A phone or operator key can be ECDSA P-384 **and** ML-DSA (FIPS 204), both required: safe while either scheme holds. ML-DSA is the algorithm Stellar chose for its own post-quantum path (CAP-0087, Protocol 30). `impalactl` enrolls a hybrid key by default.
+> - **P-384 on the card and for the card issuer.** Applet 0.5 cards carry a second, P-384 key for sign-in, and once it is registered the bridge accepts nothing weaker for that card. Card programs can be issued under a P-384 key.
+> - **An on-chain verifier.** `impala-soroban/pq-verifier` checks Impala's ML-DSA signatures through Stellar's Protocol 30 host functions.
+> - **What has not moved, and why:** cards cannot run ML-DSA, the card's transfer key stays P-256 for the Payala contract, and Stellar's own keys stay Ed25519 until the network changes them. No physical card has run applet 0.5 yet.
+>
+> Read **[why P-256 is being deprecated](docs/p256-deprecation.md)** for the reasoning, the current guidance and the operator plan, and **[docs/pqc-p384.md](docs/pqc-p384.md)** for the design.
+
 ## What It Does
 
 Impala connects the Payala offline payment system to Stellar's on-chain infrastructure. Transactions happen offline through Payala's existing network, but those funds need to move on-chain when users want to interact with the broader Stellar ecosystem. Impala makes that crossing seamless — whether a user is wrapping tokens into a Soroban smart contract, transferring value between accounts, or checking their balance from a phone.
@@ -40,20 +51,23 @@ Six components span from on-chain smart contracts through a REST API server down
 |---|---|---|
 | **impala-bridge** | Rust / Axum | REST API server — authentication, transactions, notifications, Stellar event streaming, background job processing |
 | **impala-card** | Java (JavaCard) + Kotlin Multiplatform | Smartcard applet (23 APDU commands) and cross-platform SDK for NFC card communication |
-| **impala-soroban** | Rust / Soroban SDK | `MultisigUsdcWrapper` smart contract — USDC-specific wrapper with time-locked operations and multisig verification |
+| **impala-soroban** | Rust / Soroban SDK | `MultisigUsdcWrapper` smart contract — USDC-specific wrapper with time-locked operations and multisig verification; `PqVerifier`, a stateless ML-DSA signature verifier (Protocol 30) |
 | **impala-lib** | Kotlin / Android | Android library for NFC (IsoDep + NDEF) and geolocation integration |
 | **impala-android-demo** | Kotlin / Android | Demo app with 5 auth methods, card management, transfers, and push notifications |
 | **impala-ui** | JavaScript / HTML / CSS | Admin dashboard with server-driven RBAC (7 roles, capability matrix shared with the bridge), served via Nginx |
 
 ## Key Capabilities
 
-- **Hardware root of trust** — every smartcard carries its own EC key pair (secp256r1), PIN management, and on-card balance ledger. Authentication doesn't rely solely on passwords or software tokens.
+- **Hardware root of trust** — every smartcard carries its own EC key pair (secp256r1), from applet 0.5 a second, P-384 key for sign-in, PIN management, and on-card balance ledger. Authentication doesn't rely solely on passwords or software tokens.
 - **Dual-chain transaction records** — each transaction links its Stellar and Payala identifiers, enabling cross-ledger reconciliation and audit.
 - **Time-locked multisig custody** — the Soroban smart contract requires multiple authorized signers and a configurable time delay before tokens can be withdrawn or transferred. Operations can be cancelled during the delay window.
+- **Algorithm-agile authentication keys** — every device and card key has a signature suite (`p256`, `p384`, or a hybrid of P-384 and ML-DSA-44/65/87), fixed at enrollment and enforced by the bridge; operators choose which suites may be enrolled and accepted, and a card with a P-384 key can no longer be signed in with its P-256 one. See [docs/pqc-p384.md](docs/pqc-p384.md).
 - **Five authentication methods** — username/password (Argon2), Okta SSO (OIDC), NFC smartcard (ECDSA), Google Sign-In, GitHub OAuth.
 - **Event-driven notifications** — users subscribe to events (login, transfer, profile changes) and receive alerts via SMS (Twilio), email (SES), push (FCM), or webhook.
 - **Fail-closed security** — Redis-backed rate limiting, account lockout, token revocation, and MFA brute-force protection all reject requests when Redis is unavailable, rather than silently bypassing.
 - **Issuer-pinned stablecoins in the conversion reserve** — USDC and, since its native Stellar launch, Tether's USDT0 are recognized by `(asset code, issuer)` only, through one shared list in the reserve engine; the reserve can add its own trustlines and every asset decision fails closed on anything it does not recognize.
+- **Reserve dust threshold and lumen gas reserve** — a lumen payment below a configured threshold is credited as dust and otherwise ignored (no queue row, no refund, no order match), and the reserve keeps lumens for fees behind its stablecoins: the larger of a fixed minimum and a fixed ratio of what it holds. While they are short it takes no new orders. See [docs/runbooks/conversion-reserve.md](docs/runbooks/conversion-reserve.md).
+- **A stablecoin-capable wallet CLI** — `lumencli` sends XLM, USDC, USDT0 or any `CODE:ISSUER` asset and manages trustlines, with no built-in issuer: an asset is always its code and its issuer. See [lumencli/README.md](lumencli/README.md).
 - **Production-ready infrastructure** — Terraform provisions ECS Fargate, RDS PostgreSQL, ElastiCache Redis with TLS, ALB with WAF, VPC endpoints, auto-scaling, and optional cross-region disaster recovery.
 
 ## Quick Start
@@ -86,6 +100,8 @@ cargo test
 - **[terraform/README.md](terraform/README.md)** — Infrastructure: variables, deploy workflow, migrations, rollback
 - **[docs/runbooks/README.md](docs/runbooks/README.md)** — Operational runbooks, indexed by task: [local stack](docs/runbooks/deploy-local-stack.md), [deploy](docs/runbooks/deploy.md), [admin UI](docs/runbooks/deploy-admin-ui.md), [impalactl](docs/runbooks/impalactl-operations.md), [accounts & roles](docs/runbooks/accounts-and-roles.md), [triage](docs/runbooks/triage.md), [incident response](docs/runbooks/incident-response.md), [rotate secrets](docs/runbooks/rotate-secrets.md)
 - **[impala-card/docs/apdu.md](impala-card/docs/apdu.md)** — Smartcard APDU command reference (INS codes, response formats, auth requirements)
+- **[docs/p256-deprecation.md](docs/p256-deprecation.md)** — Why authentication is moving off EC P-256: the quantum threat to signatures, current guidance (NIST IR 8547 and FIPS 204, CNSA 2.0, BSI, Stellar's plan), what changes key by key, the operator steps and timing, and what deliberately stays on classical curves
+- **[docs/pqc-p384.md](docs/pqc-p384.md)** — 384-bit EC and hybrid post-quantum signatures for authentication: the byte-level contract across the bridge, applet 0.5, the SDK, impala-lib, the Android demo, impalactl and the Soroban verifier (signature suites, device keys, the card's P-384 key, P-384 issuer keys), with what is and is not verified
 - **[docs/sep10-card-keys.md](docs/sep10-card-keys.md)** — SEP-10 (Stellar Web Authentication) with the Ed25519 key an Impala card holds: the byte-level contract across the applet, the card SDK, impala-lib, the bridge and the Android demo, with what is and is not verified
 - **[docs/sep10-api-and-admin-ui.md](docs/sep10-api-and-admin-ui.md)** — The same feature for the people who call it and run it: the public SEP-10 API (discovery, challenge, token, who gets one, errors, limits), card key registration, the admin API of the signing key, and a walkthrough of the dashboard's SEP-10 screens. Operations: [docs/runbooks/sep10.md](docs/runbooks/sep10.md)
 - **[impala-card/README.md](impala-card/README.md)** — The card: build, CAP variants, and the platform dependencies of each (JavaCard 3.0.5, 3.1 and 3.2: API levels, optional algorithms, memory, what a missing piece costs)

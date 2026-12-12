@@ -59,16 +59,28 @@ pub trait Sep10Backend: Send + Sync {
         stellar_address: &str,
         account_id: &str,
         hash: &[u8; 32],
-        pin_proof: Option<&str>,
-        device_key_id: Option<&str>,
-        device_signature: Option<&str>,
+        extras: CardExtras<'_>,
     ) -> Result<Vec<String>, AppError>;
 }
 
-/// The active card's id and EC public key, by Stellar address — for verifying
-/// a PIN proof that rode a SEP-10 sign-in.
-pub(crate) const CARD_KEYS_BY_STELLAR_ADDRESS_SQL: &str =
-    "SELECT card_id, ec_pubkey FROM card WHERE stellar_address = $1::bpchar AND is_delete = FALSE";
+/// The optional MFA extras of one SEP-10 sign-in, as the client sent them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CardExtras<'a> {
+    /// PIN proof by the card's P-256 key.
+    pub pin_proof: Option<&'a str>,
+    /// PIN proof by the card's P-384 authentication key
+    /// (`docs/pqc-p384.md` §4.4); which of the two counts is the card row's
+    /// decision (`CardSigningKey::presented`).
+    pub pin_proof_p384: Option<&'a str>,
+    pub device_key_id: Option<&'a str>,
+    pub device_signature: Option<&'a str>,
+}
+
+/// The active card's id and EC keys, by Stellar address — for verifying a
+/// PIN proof that rode a SEP-10 sign-in (under the P-384 authentication key
+/// when the card has one, 043).
+pub(crate) const CARD_KEYS_BY_STELLAR_ADDRESS_SQL: &str = "SELECT card_id, ec_pubkey, \
+     auth_pubkey::TEXT FROM card WHERE stellar_address = $1::bpchar AND is_delete = FALSE";
 
 /// Redis + Postgres.
 pub struct LiveBackend {
@@ -132,12 +144,13 @@ impl Sep10Backend for LiveBackend {
         stellar_address: &str,
         account_id: &str,
         hash: &[u8; 32],
-        pin_proof: Option<&str>,
-        device_key_id: Option<&str>,
-        device_signature: Option<&str>,
+        extras: CardExtras<'_>,
     ) -> Result<Vec<String>, AppError> {
         let mut methods: Vec<String> = Vec::new();
-        if pin_proof.is_none() && device_key_id.is_none() {
+        if extras.pin_proof.is_none()
+            && extras.pin_proof_p384.is_none()
+            && extras.device_key_id.is_none()
+        {
             return Ok(methods);
         }
         // The account id a card-held Stellar key signs in with is a UUID (the
@@ -146,30 +159,34 @@ impl Sep10Backend for LiveBackend {
             Ok(u) => u,
             Err(_) => return Err(AppError::Unauthorized),
         };
-        let row = sqlx::query_as::<_, (String, String)>(CARD_KEYS_BY_STELLAR_ADDRESS_SQL)
-            .bind(stellar_address)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| {
-                error!("sep10: database error reading card keys: {}", e);
-                AppError::InternalError("Database error".to_string())
-            })?;
-        let Some((card_id, ec_pubkey_hex)) = row else {
+        let row =
+            sqlx::query_as::<_, (String, String, Option<String>)>(CARD_KEYS_BY_STELLAR_ADDRESS_SQL)
+                .bind(stellar_address)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| {
+                    error!("sep10: database error reading card keys: {}", e);
+                    AppError::InternalError("Database error".to_string())
+                })?;
+        let Some((card_id, ec_pubkey_hex, auth_pubkey_hex)) = row else {
             return Err(AppError::Unauthorized);
         };
-        let ec_pubkey = hex::decode(ec_pubkey_hex.trim()).map_err(|_| AppError::Unauthorized)?;
+        let card_key =
+            crate::cardkey::CardSigningKey::from_row(&ec_pubkey_hex, auth_pubkey_hex.as_deref())
+                .ok_or(AppError::Unauthorized)?;
         crate::mfa::collect_card_extras(
             &self.pool,
             &self.mfa_cfg,
             &account_uuid,
             account_id,
             card_id.trim(),
-            &ec_pubkey,
+            &card_key,
             hash,
             crate::constants::DEVICE_KEY_PURPOSE_SEP10_SIGN_IN,
-            pin_proof,
-            device_key_id,
-            device_signature,
+            extras.pin_proof,
+            extras.pin_proof_p384,
+            extras.device_key_id,
+            extras.device_signature,
             &mut methods,
         )
         .await?;

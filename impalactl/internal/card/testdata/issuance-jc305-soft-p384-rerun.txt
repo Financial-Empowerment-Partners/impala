@@ -1,0 +1,47 @@
+# A recorded card session, kept as a known-answer vector for impalactl's card setup.
+# Recorded 2026-12-11 by record.sh through a logging TCP proxy between the reference issuance tool
+# (impala-card tools/issue, on the Kotlin card SDK) and the real ImpalaApplet on jcardsim:
+# hardware jc305 (a JavaCard 3.0.5 card), the default CAP with the software Ed25519 engine; the issuer key is P-384.
+# Session: the same card again, already personalized: the no-op re-run (read-only).
+# Lines: '> hex' is a command APDU exactly as sent, '< hex' the card's answer (data then SW1 SW2).
+# The tool does not SELECT (the simulator's applet is already selected); a client that does adds one exchange.
+#
+# Everything here is test material: a throwaway KMK, PINs, account and issuer (--test-issuer).
+# kmk=000102030405060708090a0b0c0d0e0f
+# user_pin=4821
+# master_pin=31415926
+# account=6f1d9c52-0b7e-4c3a-9e15-2a4b8c7d6e90
+# currency=XLM
+# initial_counter=0
+# transport_keys=GP default (40 41 .. 4F for ENC, MAC and DEK)
+# The issuer's public key, the program id and the certificate are the ones the final
+# GET_PERSONALIZATION (00 34 02, the wide layout of applet 0.5) reports: the program id in bytes 2..18,
+# the issuer's curve in byte 22 (01 p256, 02 p384), its key in the slot 23..120 (65 or 97 bytes,
+# left-aligned) and the certificate in the slot 120..224 (zero-padded DER).
+#
+# What the tool printed (its record):
+# record.card_id=a5aae98e79c3de5aa9e53f9da3f1cb4e
+# record.account_uuid=6f1d9c52-0b7e-4c3a-9e15-2a4b8c7d6e90
+# record.program_id=a457af6676ce42b2888dd5c8966fb3e7
+# record.currency=XLM
+# record.cert_id=f57eea427f6e346714e4178ecffa561f623760f985b50e802262fab964725565
+# record.applet_version=0.5+00000000
+# record.issuer_alg=p384
+# record.stellar_address=GCMHHFAT7NYWUKNCU765PCLNTAWFP3ZRQQTGZQ2TCZKOOWC3RXBPTUMO
+# record.auth_pubkey=04814440207bbb6c4092c29a7caf0e064e15995839e2c86c7d671ef541a9c31ca65e2d647485acfc819b047b5f9e45ccf700d54a6c0b91aea55c6b24d66667256584180f523a1ea2a0ff18751afacdae3fbca7af708f9fa93d8f431d40baac3eec
+# record.status=already-issued
+#
+> 00640000
+< 000000050000000000009000
+> 00340200
+< 02b7a457af6676ce42b2888dd5c8966fb3e7584c4d0002046fa8b60bc424d3e1187363168363970eae52d43f580c11a6e5e359899c073d900ba466d6132af3aec1d92f5c54ec825aa1ad2e11047395b18dcdb61b31f6a5c69bfd7f2dfb1ebe26f62248ecc2dbc07088a84eca33b2b15c3da1d6390f43b3ef3064023073066f40db51e9908ea34c5dc20f1e83d4ba77e399b6e85d8ba0dbb3a52a962c4e6e97a4a9397703eac2fc2923adae8f02302a9a174b177b6e1b8b5555b0836424fc2a0954abcbb319a6e19a92bc0047117a00cf02918fa1530a36decc13f9add83c00009000
+> 00370000
+< 0198739413fb716a29a2a7fdd7896d982c57ef3184266cc3531654e7585b8dc2f9304402202b495a9b4142dc317624626ad108d4896c12a97af1a1372e9a7b0f29adcaeb4902203b3011d76f2ac67f32ae0dd63dc2bc57082137566c73d3a9a93d2fec7a3d38ac00005387fecc4841c3418b1a6951e3c15813fc026a4945d9c0a23b98ad6bb3fa4a71bc536e179bf270d80eb1c720edf166046c4d3909e1c8954e036e05d2e2734a0c9000
+> 003c0000
+< 0104814440207bbb6c4092c29a7caf0e064e15995839e2c86c7d671ef541a9c31ca65e2d647485acfc819b047b5f9e45ccf700d54a6c0b91aea55c6b24d66667256584180f523a1ea2a0ff18751afacdae3fbca7af708f9fa93d8f431d40baac3eec304502202b495a9b4142dc317624626ad108d4896c12a97af1a1372e9a7b0f29adcaeb49022100dad2dd8ec39d76b451d20c5c529bcf53c8d962dd5f0c00ee9b0ea4d87afa8ed0009000
+> 003c0100
+< 3066023100ab9fc188449ea4b59bc4ace8e909dcdde457a1d096a33a32497360ca4e00f7d42c60cdeb532664164afc0f78c12d34ea023100d3e6bb531c8b53ac06a3869e42b32b48ff9c7242c595f67d0af21e880569c220afc64b6a4f4d9f2a06c3db60ef49d8b49000
+> 001e0000
+< 6f1d9c520b7e4c3a9e152a4b8c7d6e90a5aae98e79c3de5aa9e53f9da3f1cb4e9000
+> 00240000
+< 041c8b77a1852a8c3af7bd21aa27f681bf0fb7936e1318cb6da948ca1c86410ab1b12694731112aa1d9b9d07c4eb7e94967c527ba31b2e0d6bd8c746db6652227f9000

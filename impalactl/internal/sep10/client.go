@@ -257,8 +257,11 @@ func (c *Client) attempt(ctx context.Context, t *Toml, clientKey []byte) (*Prepa
 
 // Extras are the optional MFA fields that ride the signed challenge
 // (docs/mfa-card-pin-biometrics.md §5.1). All hex; empty means absent.
+// PinProofP384 is the PIN proof under the card's P-384 authentication key,
+// sent beside PinProof by a card that has one (docs/pqc-p384.md §4.4).
 type Extras struct {
 	PinProof        string `json:"pin_proof,omitempty"`
+	PinProofP384    string `json:"pin_proof_p384,omitempty"`
 	DeviceKeyID     string `json:"device_key_id,omitempty"`
 	DeviceSignature string `json:"device_signature,omitempty"`
 }

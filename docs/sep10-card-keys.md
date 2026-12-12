@@ -347,7 +347,7 @@ on a re-run of an already issued card, so a lost call is repaired by running
 the tool again.
 
 **Routes** (mounted only when `SEP10_ENABLED=true`; own sub-router with
-wildcard CORS, 16 KiB body limit and 10 s timeout):
+wildcard CORS, 24 KiB body limit and 10 s timeout):
 
 - `GET /.well-known/stellar.toml` → `NETWORK_PASSPHRASE`, `SIGNING_KEY`, `WEB_AUTH_ENDPOINT`.
 - `GET /auth/sep10?account=G…[&home_domain=…]` → `{"transaction": "<base64>", "network_passphrase": "…"}`.

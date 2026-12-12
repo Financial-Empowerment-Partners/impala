@@ -164,7 +164,8 @@ const (
 )
 
 // StepUpRequest is POST /mfa/step-up. TOTP sends Code; a device key sends
-// Challenge, KeyID and DeviceSignature (hex DER).
+// Challenge, KeyID and DeviceSignature (hex, in the shape of the key's
+// signature suite).
 type StepUpRequest struct {
 	MFAType         string `json:"mfa_type"`
 	Code            string `json:"code,omitempty"`
@@ -210,12 +211,27 @@ type DeviceKey struct {
 	Platform         *string `json:"platform"`
 	UserVerification string  `json:"user_verification"`
 	CreatedAtUnix    int64   `json:"created_at_unix"`
+	// Alg is the key's signature suite name (docs/pqc-p384.md §2). A bridge
+	// from before suites existed does not send it: see Suite.
+	Alg string `json:"alg"`
 }
 
-// EnrollDeviceKeyRequest is POST /mfa/device-keys. PublicKey is the 65-byte
-// uncompressed P-256 point as 130 hex; Signature the hex DER ECDSA-SHA256
-// over the enroll-purpose device message for Challenge.
+// Suite is the key's signature suite name: "p256" when the bridge names
+// none, since every key enrolled before suites existed is one.
+func (k DeviceKey) Suite() string {
+	if k.Alg == "" {
+		return "p256"
+	}
+	return k.Alg
+}
+
+// EnrollDeviceKeyRequest is POST /mfa/device-keys. Alg is the key's
+// signature suite name, omitted for p256 (the bridge's default, and the only
+// request a bridge from before suites existed accepts). PublicKey and
+// Signature are hex in that suite's shapes; the signature is over the
+// enroll-purpose device message for Challenge.
 type EnrollDeviceKeyRequest struct {
+	Alg              string `json:"alg,omitempty"`
 	PublicKey        string `json:"public_key"`
 	Label            string `json:"label,omitempty"`
 	Platform         string `json:"platform,omitempty"`

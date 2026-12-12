@@ -59,7 +59,9 @@ Multi-factor:
                              Add a factor; the new tokens replace the stored ones
   mfa totp enroll            Enroll TOTP (prints the otpauth URI, shown once)
   mfa device enroll|list|revoke
-                             A P-256 key on this machine as a possession factor
+                             A key on this machine as a possession factor
+                             (enroll --alg: p256, p384, or hybrid P-384 + ML-DSA
+                             p384-mldsa44|65|87; default p384-mldsa65)
   mfa admin show <id>        An account's factor summary (accounts-read roles)
   mfa admin mandate <id> on|off
                              Require MFA for an account (admin; on signs it out)
@@ -76,14 +78,15 @@ SEP-10 (card sign-in with Stellar Web Authentication):
 
 Cards (the impala-card simulator transport, tcp:HOST:PORT):
   card info --card tcp:HOST:PORT
-                             Read-only: applet, ids, state, Stellar key, PIN policy
+                             Read-only: applet, ids, state, Stellar key, P-384 key, PIN policy
   card setup --card tcp:HOST:PORT --account <uuid>
                              Issue a card: SCP03 keys, certificate, PERSONALIZE,
-                             PINs, Stellar key (admin or key-custodian + the holder)
+                             PINs, Stellar and P-384 keys (admin or key-custodian + the holder)
   card pin change|reset      The holder changes the PIN; the master PIN resets it
   card pin policy on|off     Require (or stop requiring) the PIN to sign in
   card issuer show           Is the card program configured (public)
-  card issuer generate       Create (or --rotate) the program issuer key (generate-only)
+  card issuer generate       Create (or --rotate) the program issuer key (generate-only;
+                             --alg p256|p384)
 
 Accounts:
   account create             Link a Stellar account to a Payala account

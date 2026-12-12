@@ -130,9 +130,11 @@ com.payala.impala.demo
 │   ├── TokenManager.kt           Encrypted token storage (EncryptedSharedPreferences)
 │   ├── GoogleAuthHelper.kt       Google Sign-In via Credential Manager
 │   ├── GitHubAuthHelper.kt       GitHub OAuth via Custom Tabs (+ GitHubRedirectActivity)
-│   └── OktaAuthHelper.kt         Okta OIDC (+ OktaRedirectActivity)
+│   ├── OktaAuthHelper.kt         Okta OIDC (+ OktaRedirectActivity)
+│   └── DeviceMfa.kt              The phone's device key as an MFA factor: enrollment (suite p384 by default) and the assertion signer
 ├── card/
 │   ├── CardStore.kt              Per-account local record of registered cards (survives logout)
+│   ├── CardAuthKeyRegistration.kt  PUT /card/auth-key for a card's P-384 authentication key, checked on the phone first
 │   ├── TapProgress.kt            Non-card progress steps (CONTACTING_BRIDGE) reported to the tap sheet
 │   ├── ApduTraceLog.kt           Debug only: header-only exchanges of the last 20 production taps
 │   ├── SimulatorStatus.kt        READY / BUSY / DOWN of the simulated card
@@ -246,6 +248,24 @@ used, and why a fallback happened, is in the Activity Log. Registering a card
 on; a card issued with the issuance tool has its key registered by the tool;
 and a card whose key the bridge still does not know has it registered right
 after its next legacy login.
+
+**A card with a P-384 authentication key (applet 0.5) signs the legacy
+challenge with both of its keys** (`docs/pqc-p384.md` §4.4): `SIGN_AUTH`, then
+`SIGN_AUTH_384`, in the same tap, and a PIN proof likewise. The app posts both
+(`signature` and `signature_p384`; `pin_proof` and `pin_proof_p384`, on
+`POST /auth/card` and, for the PIN proof, on `POST /auth/sep10`) and the bridge
+decides which one counts: the P-384 one only for a card whose key it has
+registered, the P-256 one for any other card. The app cannot know which, and
+is not told. A card without the key (an older applet, or hardware without
+P-384) posts exactly the body it always posted. The key itself is registered
+with `PUT /card/auth-key` right after the card is registered on the Cards
+screen and again after each card login (the bridge answers success for a key
+it already has); the app checks the card's two cross-signatures on the phone
+first and sends nothing that does not verify. A refusal or an outage of that
+request is written to the Activity Log (`The card's P-384 authentication key
+was not registered (…)`) and, on the Cards screen, shown; it never fails the
+registration or the login, and until it succeeds the card signs in with its
+P-256 key.
 1. "Sign in with Card" opens the tap sheet and arms reader mode; only that tap
    is acted on, and a second tap while a login is in flight is ignored (logged
    as a stray tap).
@@ -258,8 +278,11 @@ after its next legacy login.
    32-hex card UUID; the 32-byte challenge lives 60 s and the fetch is bounded
    by the login timeout so a slow network aborts before signing.
 4. `SIGN_AUTH`: the card signs `"IMPALA-AUTH:" ‖ accountId ‖ challenge`
-   (DER ECDSA-P256, lowercase hex on the wire).
-5. `POST /auth/card {card_id, signature}` → refresh token → `POST /token` →
+   (DER ECDSA-P256, lowercase hex on the wire). A card with a P-384
+   authentication key then signs the same message with `SIGN_AUTH_384`
+   (DER ECDSA-P384/SHA-384).
+5. `POST /auth/card {card_id, signature}` (plus `signature_p384` from a card
+   that made one) → refresh token → `POST /token` →
    temporal token. The card id and the on-card account UUID are stored with the
    session. A 401 reads "Card not recognised or challenge expired — tap again"
    (the bridge answers an unregistered card with the same generic 401); 429 is
@@ -271,6 +294,36 @@ card that answers no Impala applet for this flavor's AID (SW `6A82`, `6999` or
 for another network, not an Impala card, or an unsupported applet version."
 The raw status word is shown in debug builds only (a chip on the tap sheet);
 the Card Lab always shows it.
+
+### Device key (the phone as a factor)
+
+The data path only; the prompting screens are not built
+(`docs/mfa-card-pin-biometrics.md` §9). `DeviceMfa` enrolls a biometric-bound
+Android Keystore key at `POST /mfa/device-keys` and hands the sign-in and
+step-up flows a signer for it.
+
+- **The key has a signature suite** (`docs/pqc-p384.md` §2-3), chosen at
+  enrollment and recorded with the Keystore alias: `p384` by default
+  (`secp384r1`, `SHA384withECDSA`, a 97-byte public key, the 95-byte
+  version-2 assertion message), or `p256` when the caller asks for it (the
+  original key, the 78-byte message). A key enrolled before suites existed is
+  `p256` and keeps working unchanged.
+- **`alg` is sent only for a suite other than `p256`**, so a `p256` enrollment
+  is the request it always was and a bridge from before the suites accepts it.
+- **A bridge that refuses the suite says so and the app stops there.** `400
+  device_key_alg_unknown` (the bridge does not know the suite; it may be older
+  than it) and `400 device_key_alg_not_allowed` (its `MFA_DEVICE_KEY_ALGS`
+  policy does not enroll it) surface as `DeviceKeyAlgRefusedException`, naming
+  the suite. Nothing is enrolled and the key made for the attempt is deleted.
+  There is no silent second attempt with `p256`: which suites a deployment
+  takes is the operator's decision, and a quiet downgrade would hide that the
+  phone's factor is weaker than the one asked for.
+- **No post-quantum key on the phone.** The hybrid suites (`p384-mldsa44/65/87`:
+  ECDSA P-384 and ML-DSA, both required) are in the suite table so the app can
+  name a key another client enrolled (`GET /mfa/device-keys` now carries
+  `alg`), but the app cannot create one: the Android Keystore has no ML-DSA,
+  and a hybrid key whose ML-DSA half lived in software is not offered. P-384
+  is not post-quantum.
 
 ### The tap sheet
 
@@ -360,7 +413,11 @@ modes, and the tap sheet's window follows the same rule (`EdgeToEdgeTest`).
   (Registered, or "Not this bridge's program" when the card's program id is not
   the bridge's), and `applet <version> · <state> · registered <date>`. The
   holder name and balance are never on the face.
-- FAB → tap sheet → `POST /card {account_id, card_id, ec_pubkey}`; refused
+- FAB → tap sheet → `POST /card {account_id, card_id, ec_pubkey}`, then, for a
+  card with a P-384 authentication key, `PUT /card/auth-key {card_id,
+  auth_pubkey, auth_binding_sig, auth_proof_sig}`. If the second request fails
+  the card is still registered, and the message says the key was not and why;
+  refused
   before sending when the applet is older than 0.2, the card is not issued, or
   the card was issued to a different account ("This card was issued to a
   different account") — the bridge would accept that row but card login could
@@ -442,9 +499,12 @@ inspect").
   ATQA/SAK, NFC-B facts), Applet (AID or "Default selection (no SELECT)",
   version line such as `0.2 · r17 · g1a2b3c4d`, alive), Identity (card id,
   account, holder name, card key fingerprint), Personalization (state, flags,
-  program id, currency, issuer key fingerprint), Certificate (length,
-  `cert_id`, "Verified under the card's issuer key" — a local ECDSA P-256
-  check), Stellar key (only for a card that has one: the `G…` address, the
+  program id, currency, issuer key fingerprint), Certificate (issuer key
+  curve — "P-256 (certificate version 1)" or "P-384 (certificate version 2)" —
+  length, `cert_id`, "Verified under the card's issuer key" — a local ECDSA
+  check on the issuer's curve), Authentication key (P-384) (only for an applet
+  0.5 card that has one: its fingerprint and the same two local checks as the
+  Stellar key), Stellar key (only for a card that has one: the `G…` address, the
   Ed25519 engine — `soft` for the JavaCard 3.0.5 build, `native` for JavaCard
   3.1 — and two local checks, "Vouched for by the card key" and "Proof of
   possession", each "Verified for this card and account" or not; before
@@ -463,7 +523,10 @@ inspect").
   Certificate verifies under the card's issuer key; **Stellar key for SEP-10**
   (PASS when the card holds a Stellar key and both of its cross-signatures
   verify on the phone, INFO for a card without one: a legacy card is not a
-  broken card); Issuer matches this bridge; Certificate verifies under this
+  broken card); **P-384 authentication key** (PASS when the card holds one
+  and both of its cross-signatures verify on the phone; INFO for an applet
+  older than 0.5 or hardware without P-384: such a card signs in with its
+  P-256 key); Issuer matches this bridge; Certificate verifies under this
   bridge's key; **Server offers SEP-10 sign-in** (PASS when the home domain's
   `stellar.toml` names a signing key and a web-auth endpoint and the card has
   a key; WARN with a remedy when a card with a key meets a server that does
@@ -512,7 +575,10 @@ inspect").
   `HTTP_503`, `NO_WEB_AUTH`). It is discovery only: no challenge is requested.
   The bridge rows include its program id, **Bridge issuer key fingerprint**
   (the bridge key in the Inspector's `ab:cd:…` format, so it can be compared
-  with a card's issuer key fingerprint at a glance) and **Operator
+  with a card's issuer key fingerprint at a glance; a P-256 key is 130 hex
+  characters on the wire and a P-384 key 194, and both have one), **Bridge
+  issuer key curve** (told from the key; `GET /card-issuer` also says `alg`,
+  which a bridge older than P-384 issuers does not send) and **Operator
   fingerprint** (the bridge's own key fingerprint, as its admin tools print
   it). Then build and device facts: version, flavor, build type, application
   id, Stellar network (only until the bridge row names it), bridge URL, applet
@@ -591,6 +657,11 @@ tokens, PINs, signatures, challenges, e-mail addresses or holder names
      new one).
    - *Certificate verifies under the card's issuer key* FAIL: the card was
      personalized incorrectly; reissue it.
+   - *Certificate verifies under this bridge's key* FAIL naming two curves
+     ("certified by a P-256 issuer key and the bridge's issuer key is P-384"):
+     the program's issuer key was rotated to the other curve after this card
+     was issued. The card must be re-certified under the new key
+     (`docs/pqc-p384.md` §5.1).
    - *Issuer matches this bridge* FAIL — **program mismatch**: the card was
      issued by another program, typically a login-only card from a test
      issuer. This alone does **not** stop sign-in (login checks the registered
@@ -638,6 +709,13 @@ tokens, PINs, signatures, challenges, e-mail addresses or holder names
      holds a privileged role (admin, treasurer, key-custodian, auditor): the
      bridge refuses those on SEP-10 by design, and the legacy login is the
      answer.
+   - **A card that signed in yesterday and is refused today (401), with
+     nothing changed on the card.** If the card has a P-384 authentication key
+     and the bridge has it registered, the bridge verifies the card under
+     that key only. This app always sends both signatures, so it is not
+     affected; a client that sends `signature` alone is. The Inspector's
+     Authentication key rows say whether the card has the key and whether its
+     two signatures verify.
    - **"The server's sign-in challenge could not be verified".** The bridge's
      SEP-10 challenge failed one of the app's checks, and the app did not fall
      back on purpose. Usual causes: `SEP10_HOME_DOMAIN` names another host

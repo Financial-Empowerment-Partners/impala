@@ -96,6 +96,7 @@ open class ImpalaException : BIBOException {
                 0x6227 -> ImpalaCryptoException("Error initializing signer (0x6227)")
                 0x6230 -> ImpalaCryptoException("EC card key missing (0x6230)")
                 0x623C -> ImpalaCryptoException("Stellar key missing (0x623C)")
+                0x623D -> ImpalaCryptoException("P-384 authentication key missing (0x623D)")
 
                 // SEP-10: the card's own parser refused the challenge transaction
                 0x6240 -> ImpalaChallengeException("SEP-10 challenge malformed (0x6240)")

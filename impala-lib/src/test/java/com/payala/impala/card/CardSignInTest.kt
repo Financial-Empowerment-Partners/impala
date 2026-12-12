@@ -424,6 +424,199 @@ class CardSignInTest {
         assertTrue(Jca.verifyP256(pub, "IMPALA-APIN:".toByteArray() + s.card.accountId + challenge, der))
     }
 
+    // ── Both signatures, one counts (docs/pqc-p384.md §4.4) ─────────────────
+
+    private fun unhex(hex: String) = ByteArray(hex.length / 2) { hex.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
+
+    /** The card's P-384 authentication key, read host-side (GET_AUTH_KEY). */
+    private fun authPub(s: Setup) = Jca.jcaPublicKey384(s.card.sdk.getAuthKey()!!.publicKey)
+
+    private fun signInMessage(s: Setup, tag: String, challenge: ByteArray = ByteArray(32) { 0x5a }) =
+        tag.toByteArray() + s.card.accountId + challenge
+
+    @Test
+    fun `a card with an authentication key signs the legacy challenge with both keys, each verifying under its own`() {
+        val s = setup(SimulatorBibo.ED25519_NONE) // no Stellar key: the legacy path; the default hardware has P-384
+        val auth = authPub(s)
+        s.cardCommands.clear()
+        val result = run(s) as CardSignInResult.Legacy
+
+        // P-256 where it always was
+        assertLegacySignature(s, result)
+        // P-384 beside it, over the same message, ECDSA / SHA-384, under the authentication key
+        val p384 = unhex(result.signatureP384Hex!!)
+        assertTrue(p384.size in 8..104)
+        assertEquals(result.signatureP384Hex, result.signatureP384Hex!!.lowercase())
+        val message = signInMessage(s, "IMPALA-AUTH:")
+        assertTrue(Jca.verifyP384(auth, message, p384))
+        assertTrue(CardAuthKeys.signInSignatureVerifies(result.identity.authKey!!.publicKey, s.card.accountId, ByteArray(32) { 0x5a }, p384))
+        // each under its own key and digest only
+        assertFalse(Jca.verifyP384(auth, signInMessage(s, "IMPALA-APIN:"), p384))
+        assertFalse(result.signatureHex == result.signatureP384Hex)
+        // no PIN was given: no PIN proof of either kind
+        assertNull(result.pinProofHex)
+        assertNull(result.pinProofP384Hex)
+
+        // SIGN_AUTH first, then SIGN_AUTH_384, once each, after the one GET_USER_VERIFICATION
+        assertEquals(listOf(0x39, 0x25, 0x3D), s.cardCommands.filter { it in setOf(0x39, 0x25, 0x3D) })
+        // still one mechanism, one fetch, the same three steps
+        assertNull(result.fallback)
+        assertEquals(1, s.legacyFetches.size)
+        assertEquals(listOf(CardSignIn.Step.READING_CARD, CardSignIn.Step.CONTACTING_SERVER, CardSignIn.Step.SIGNING), s.steps)
+    }
+
+    @Test
+    fun `a card on hardware without P-384 signs once and yields no P-384 value`() {
+        for (platform in listOf(CardPlatform.JC305_NO_P384, CardPlatform.JC32_NO_P384)) {
+            val s = setup(SimulatorBibo.ED25519_NONE, platform = platform)
+            val result = offMain {
+                ImpalaCardSession.fromBibo(s.card.bibo).use { s.signIn.signIn(it, null, SignInOptions(pin = "1111")) }
+            } as CardSignInResult.Legacy
+            assertLegacySignature(s, result)
+            assertNull(platform.name(), result.signatureP384Hex)
+            // the PIN proof is P-256 alone too
+            assertTrue(Jca.verifyP256(Jca.jcaPublicKey(s.card.pub65), signInMessage(s, "IMPALA-APIN:"), unhex(result.pinProofHex!!)))
+            assertNull(platform.name(), result.pinProofP384Hex)
+            assertFalse("${platform.name()}: SIGN_AUTH_384 is never sent to a card that did not report the key", 0x3D in s.cardCommands)
+            assertEquals(2, s.cardCommands.count { it == 0x25 })
+        }
+    }
+
+    @Test
+    fun `a legacy sign-in with the user PIN carries the PIN proof under both keys`() {
+        val s = setup(SimulatorBibo.ED25519_NONE)
+        val auth = authPub(s)
+        s.cardCommands.clear()
+        val result = offMain {
+            ImpalaCardSession.fromBibo(s.card.bibo).use { s.signIn.signIn(it, null, SignInOptions(pin = "1111")) }
+        } as CardSignInResult.Legacy
+        val apin = signInMessage(s, "IMPALA-APIN:")
+        val auth256 = Jca.jcaPublicKey(s.card.pub65)
+        assertTrue(Jca.verifyP256(auth256, apin, unhex(result.pinProofHex!!)))
+        val twin = unhex(result.pinProofP384Hex!!)
+        assertTrue(Jca.verifyP384(auth, apin, twin))
+        // a PIN proof is not a sign-in signature and the reverse, under either key
+        assertFalse(Jca.verifyP384(auth, signInMessage(s, "IMPALA-AUTH:"), twin))
+        assertFalse(Jca.verifyP384(auth, apin, unhex(result.signatureP384Hex!!)))
+        assertTrue(CardAuthKeys.signInSignatureVerifies(result.identity.authKey!!.publicKey, s.card.accountId, ByteArray(32) { 0x5a }, twin, pinProof = true))
+        // VERIFY_PIN, then plain x2, then PIN proof x2
+        assertEquals(listOf(0x18, 0x25, 0x3D, 0x25, 0x3D), s.cardCommands.filter { it in setOf(0x18, 0x25, 0x3D) })
+    }
+
+    @Test
+    fun `a SEP-10 sign-in with the user PIN sends the PIN proof under both keys`() {
+        val s = setup(SimulatorBibo.ED25519_SOFT)
+        val auth = authPub(s)
+        var postedTx: String? = null
+        val inner = s.transport.post
+        s.transport.post = { endpoint, tx -> postedTx = tx; inner(endpoint, tx) }
+        offMain { ImpalaCardSession.fromBibo(s.card.bibo).use { s.signIn.signIn(it, null, SignInOptions(pin = "1111")) } } as CardSignInResult.Sep10
+
+        val extras = s.transport.lastPostExtras
+        val hash = challengeHashOf(s.anchor, postedTx!!)
+        val apin = signInMessage(s, "IMPALA-APIN:", hash)
+        assertTrue(Jca.verifyP256(Jca.jcaPublicKey(s.card.pub65), apin, unhex(extras.pinProofHex!!)))
+        assertTrue(Jca.verifyP384(auth, apin, unhex(extras.pinProofP384Hex!!)))
+        // the JSON the transport appends: the field it always sent, then its twin
+        assertEquals(
+            ",\"pin_proof\":\"${extras.pinProofHex}\",\"pin_proof_p384\":\"${extras.pinProofP384Hex}\"",
+            extras.jsonTail()
+        )
+        // SEP-10 itself is untouched: the Stellar key signed the challenge, SIGN_AUTH made no sign-in signature
+        assertTrue(0x38 in s.cardCommands)
+        assertTrue(s.legacyFetches.isEmpty())
+    }
+
+    @Test
+    fun `a card without the key posts the SEP-10 body it always posted`() {
+        val s = setup(SimulatorBibo.ED25519_SOFT, platform = CardPlatform.JC305_NO_P384)
+        offMain { ImpalaCardSession.fromBibo(s.card.bibo).use { s.signIn.signIn(it, null, SignInOptions(pin = "1111")) } } as CardSignInResult.Sep10
+        val extras = s.transport.lastPostExtras
+        assertNull(extras.pinProofP384Hex)
+        assertEquals(",\"pin_proof\":\"${extras.pinProofHex}\"", extras.jsonTail())
+        assertFalse(0x3D in s.cardCommands)
+    }
+
+    @Test
+    fun `the SEP-10 extras leave out what is absent and add the twin last`() {
+        assertEquals("", com.payala.impala.stellar.Sep10PostExtras.NONE.jsonTail())
+        assertTrue(com.payala.impala.stellar.Sep10PostExtras.NONE.isEmpty)
+        assertEquals(
+            ",\"pin_proof\":\"3006\",\"device_key_id\":\"k\",\"device_signature\":\"3007\"",
+            com.payala.impala.stellar.Sep10PostExtras("3006", "k", "3007").jsonTail()
+        )
+        assertEquals(
+            ",\"pin_proof\":\"3006\",\"device_key_id\":\"k\",\"device_signature\":\"3007\",\"pin_proof_p384\":\"3008\"",
+            com.payala.impala.stellar.Sep10PostExtras("3006", "k", "3007", "3008").jsonTail()
+        )
+        assertFalse(com.payala.impala.stellar.Sep10PostExtras(pinProofP384Hex = "3008").isEmpty)
+    }
+
+    /** A sign-in over [bibo], a transport in front of the real card that can change one answer. */
+    private fun runOver(s: Setup, bibo: com.impala.sdk.apdu4j.BIBO, pin: String? = null): CardSignInResult =
+        offMain { ImpalaCardSession.fromBibo(bibo).use { s.signIn.signIn(it, null, SignInOptions(pin = pin)) } }
+
+    @Test
+    fun `SIGN_AUTH_384 answering 623D means no P-384 signature, and any other refusal fails the sign-in`() {
+        // The card reported the key and then has none to sign with: the P-256 signature stands alone.
+        setup(SimulatorBibo.ED25519_NONE).let { s ->
+            val faulty = FaultInjectingBibo(s.card.bibo)
+            faulty.responseRewrites[0x3D] = { byteArrayOf(0x62, 0x3D) }
+            val result = runOver(s, faulty) as CardSignInResult.Legacy
+            assertLegacySignature(s, result)
+            assertNull(result.signatureP384Hex)
+            assertEquals("it was asked", 1, faulty.insSent.count { it == 0x3D })
+        }
+        // Any other status word is the outcome of the sign-in: nothing is returned, nothing is dropped.
+        for (sw in listOf(0x6F00, 0x6985, 0x6D00, 0x6700)) {
+            val s = setup(SimulatorBibo.ED25519_NONE)
+            val faulty = FaultInjectingBibo(s.card.bibo)
+            faulty.responseRewrites[0x3D] = { byteArrayOf((sw shr 8).toByte(), sw.toByte()) }
+            assertThrows("SW %04X".format(sw), CardFlowException::class.java) { runOver(s, faulty) }
+        }
+        // The same for the PIN proof's twin: a refusal there fails the sign-in too.
+        setup(SimulatorBibo.ED25519_NONE).let { s ->
+            val faulty = FaultInjectingBibo(s.card.bibo)
+            var calls = 0
+            faulty.responseRewrites[0x3D] = { resp -> if (++calls == 2) byteArrayOf(0x6F, 0x00) else resp }
+            assertThrows(CardFlowException::class.java) { runOver(s, faulty, pin = "1111") }
+        }
+        // A P-384 answer that is not a DER signature of the right size is an error, not a missing signature.
+        setup(SimulatorBibo.ED25519_NONE).let { s ->
+            val faulty = FaultInjectingBibo(s.card.bibo)
+            faulty.responseRewrites[0x3D] = { byteArrayOf(0x30, 0x02, 0x00, 0x00, 0x90.toByte(), 0x00) }
+            assertThrows(CardFlowException::class.java) { runOver(s, faulty) }
+        }
+    }
+
+    @Test
+    fun `a fallback sign-in carries both signatures too, and the rule that chose it is unchanged`() {
+        val s = setup(SimulatorBibo.ED25519_NATIVE)
+        val auth = authPub(s)
+        s.transport.post = { _, _ -> throw Sep10HttpException(401, "{\"error\":\"unauthorized\"}") }
+        val result = run(s) as CardSignInResult.Legacy
+        assertEquals(Sep10Fallback.NOT_REGISTERED, result.fallback)
+        assertLegacySignature(s, result)
+        assertTrue(Jca.verifyP384(auth, signInMessage(s, "IMPALA-AUTH:"), unhex(result.signatureP384Hex!!)))
+    }
+
+    @Test
+    fun `signChallenge is the P-256 signature alone and signChallengeBoth is both`() {
+        val s = setup(SimulatorBibo.ED25519_NONE)
+        val auth = authPub(s)
+        val one = offMain { ImpalaCardSession.fromBibo(s.card.bibo).use { CardAuthenticator.signChallenge(it, legacyChallengeHex) } }
+        assertTrue(Jca.verifyP256(Jca.jcaPublicKey(s.card.pub65), signInMessage(s, "IMPALA-AUTH:"), unhex(one)))
+        val both = offMain { ImpalaCardSession.fromBibo(s.card.bibo).use { CardAuthenticator.signChallengeBoth(it, legacyChallengeHex) } }
+        assertTrue(both.hasP384)
+        assertTrue(Jca.verifyP256(Jca.jcaPublicKey(s.card.pub65), signInMessage(s, "IMPALA-AUTH:"), unhex(both.signatureHex)))
+        assertTrue(Jca.verifyP384(auth, signInMessage(s, "IMPALA-AUTH:"), unhex(both.signature384Hex!!)))
+        // a read-only session signs with neither
+        val readOnly = ImpalaCardSession.fromBibo(s.card.bibo, readOnly = true)
+        val refused = assertThrows(CardFlowException::class.java) { offMain { CardAuthenticator.signChallengeBoth(readOnly, legacyChallengeHex) } }
+        assertEquals("ReadOnlyRefused(SIGN_AUTH)", refused.error.toString())
+        assertThrows(IllegalStateException::class.java) { CardAuthenticator.signChallengeBoth(ImpalaCardSession.fromBibo(s.card.bibo), legacyChallengeHex) }
+    }
+
     @Test
     fun `mfa domain tags match the bridge byte for byte`() {
         // Shared card/bridge vectors (scripts/check-shared-vectors.sh).

@@ -105,6 +105,23 @@ class BridgeProbeTest {
     }
 
     @Test
+    fun `card-issuer alg is passed on, and its absence is not an error`() {
+        val p384Key = "04" + "cd".repeat(96)
+        val json = """{"configured":true,"version":2,"alg":"p384","public_key_hex":"$p384Key","fingerprint":"aa:bb:cc","redemption_uuid":"40000000-0000-4000-8000-000000000009","program_id_hex":"${"a0".repeat(16)}"}"""
+        val result = probe(CannedBridge.healthy(issuerJson = json).client).tryRun()!!
+        assertEquals("p384", result.issuerAlg)
+        assertEquals(true, result.issuerConfigured)
+        val facts = result.issuerFacts as IssuerFacts.Known
+        assertEquals("p384", facts.alg)
+        assertEquals(194, facts.publicKeyHex!!.length)
+
+        // an older bridge: no alg, a 130-hex key
+        val old = probe(CannedBridge.healthy(issuerJson = CannedBridge.issuer("04" + "ab".repeat(64), "a0".repeat(16))).client).tryRun()!!
+        assertNull(old.issuerAlg)
+        assertNull((old.issuerFacts as IssuerFacts.Known).alg)
+    }
+
+    @Test
     fun `a configured flag without a key is not configured`() {
         val half = CannedBridge.healthy(issuerJson = """{"configured":true,"program_id_hex":"aa"}""")
         assertEquals(false, probe(half.client).tryRun()!!.issuerConfigured)

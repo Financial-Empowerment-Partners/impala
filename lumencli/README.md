@@ -1,8 +1,10 @@
 # Stellar Lumens Command Line Interface
 
-`lumencli` is a command-line wallet for **Stellar Lumens (XLM)**. It uses the
-Stellar SDK to create accounts, show the public key associated with an account,
-view balances, and send and receive lumens — on **mainnet** or **testnet**.
+`lumencli` is a command-line wallet for **Stellar Lumens (XLM)** and the
+stablecoins issued on Stellar, **USDC** and **USDT0**. It uses the Stellar SDK
+to create accounts, show the public key associated with an account, view
+balances, open trustlines, and send and receive lumens and issued assets — on
+**mainnet** or **testnet**.
 
 ## Install
 
@@ -41,8 +43,10 @@ lumencli account fund       Fund an account via testnet Friendbot (testnet only)
 lumencli balance <address>  Show the balances of an account
 lumencli history <address>  Show the transaction history of an account
 lumencli tx <hash>          Show one transaction: status, fee, memo, operations
-lumencli send               Send XLM to another account
-lumencli receive            Show your address for receiving XLM
+lumencli send               Send XLM, or with --asset USDC, USDT0 or another issued asset
+lumencli receive            Show your address for receiving funds
+lumencli trustline add      Let your account hold an issued asset (USDC, USDT0, ...)
+lumencli trustline remove   Close a trustline (its balance must be zero)
 lumencli sep10 info <home-domain>       Show a server's SEP-10 settings (stellar.toml)
 lumencli sep10 challenge <home-domain>  Fetch and check a SEP-10 challenge; nothing is signed
 lumencli sep10 inspect [<envelope>]     Decode (and optionally check) a challenge offline
@@ -95,6 +99,72 @@ To run the same commands on mainnet, drop `--network testnet` (or set it to
 `mainnet`). Friendbot is testnet-only; on mainnet a new account must be funded
 by an existing account via `account create`.
 
+## Stablecoins and other issued assets
+
+`send`, `trustline` and `history` take `--asset`:
+
+| Value | Meaning |
+| ----- | ------- |
+| `native`, `XLM` | The lumen. `send`'s default. |
+| `USDC`, `USDT0` | The stablecoin whose issuer you configured in `LUMEN_USDC_ISSUER` / `LUMEN_USDT0_ISSUER`. |
+| `CODE:ISSUER` | Any issued asset, by its issuer's full `G...` address. Never reads the environment. |
+
+**An asset is its code and its issuer.** Asset codes are not unique on Stellar
+— anyone can issue an asset named `USDC` — so lumencli has **no built-in
+issuer** and never matches on a code alone. Set the issuer once per shell:
+
+```bash
+export LUMEN_USDC_ISSUER=G...    # from the issuer's own documentation
+export LUMEN_USDT0_ISSUER=G...   # likewise; verify it before you trust it
+```
+
+Take each address from the issuer's own documentation, not from a search
+result or a third-party list, and remember that issuers differ between mainnet
+and testnet: a variable set for one network is wrong on the other. Whenever an
+alias is used, the issuer it resolved to is printed in full on stderr, and it
+is named in full in the mainnet confirmation prompt and in the receipt. A bare
+`USDC` with the variable unset is refused before anything touches the network.
+
+**Trustlines.** An account can hold or receive an issued asset only after it
+has opened a trustline for exactly that code and issuer:
+
+```bash
+# let this account hold USDT0 (seed from $LUMEN_SECRET or a no-echo prompt)
+lumencli --network testnet trustline add --asset USDT0
+lumencli --network testnet trustline add --asset USDC --limit 5000   # cap what it will hold
+
+# send 25 USDC, with a memo, exactly as for XLM
+lumencli --network testnet send --asset USDC --to G...DEST --amount 25 --memo "invoice 42"
+
+# close a trustline; the network requires its balance to be zero
+lumencli --network testnet trustline remove --asset USDT0
+```
+
+- `trustline add` first checks that the issuer exists on the selected network,
+  which catches a mainnet issuer used on testnet (or the reverse) before the
+  secret is read. With no `--limit` the trustline is unlimited.
+- Each trustline raises the account's minimum XLM balance by one base reserve
+  (0.5 XLM at the time of writing) until it is removed, and both forms cost the
+  transaction fee. They are submitted transactions, so off testnet they ask for
+  the same confirmation as `send` (`--yes` to script it), and an unknown
+  outcome is [exit 3](#ambiguous-submissions-exit-3).
+- `send --asset` checks the **destination's** trustline before your secret is
+  read, and refuses — naming the command the recipient must run — if the
+  destination has none, has one only for a namesake from another issuer, or is
+  not authorized by the issuer. Paying the issuer itself needs no trustline.
+  The sender's side cannot be checked that early (its address comes from the
+  secret); there the network's verdict is reported with its result code and
+  what it means, e.g. `op_src_no_trust` or `op_underfunded`.
+- The [missing-memo guard](#missing-memo-guard) applies to issued assets
+  exactly as to XLM; exchanges credit stablecoin deposits by memo too.
+- `balance` lists every issued asset with its full issuer, so two trustlines
+  sharing a code are never confused.
+- Amounts carry at most seven decimal places, as for XLM. The fee and the
+  account reserve are always paid in XLM, whatever is sent.
+
+`account create` funds a new account with XLM only: an account must exist, and
+open its trustline, before it can be sent a stablecoin.
+
 ## Transaction history
 
 `history <address>` lists the operations that moved funds into or out of an
@@ -138,7 +208,7 @@ sub-addresses. To isolate one muxed depositor, pass the `M...` address to
 | `--csv` | Write CSV instead of the human listing. Mutually exclusive with `--json`. |
 | `--sent` / `--received` | Only entries in one direction. Mutually exclusive with each other (the default already shows both). `self` entries (conversions) are both a send and a receive, so they match either filter. |
 | `--counterparty <G...\|M...>` | Only entries with this counterparty. See below for G vs. M semantics. |
-| `--asset <native\|XLM\|CODE:ISSUER>` | Only entries moving this asset (either leg of a path payment). The issuer is required for non-native assets — see below. |
+| `--asset <native\|XLM\|USDC\|USDT0\|CODE:ISSUER>` | Only entries moving this asset (either leg of a path payment). The issuer is required for non-native assets — see below. |
 | `--since <t>` / `--until <t>` | Time range, inclusive at both ends. `YYYY-MM-DD` (UTC; a date-only `--until` covers that whole UTC day) or RFC3339. |
 | `--summary` | Per-asset totals over the (filtered) range instead of the listing. No CSV form; combines with `--json`. Incompatible with `--follow` (totals need a finished range) and `--all-ops`. |
 | `--all-ops` | List every operation type, not just the fund-moving kinds. Incompatible with the direction/counterparty/asset filters and `--follow` — see below. |
@@ -161,6 +231,9 @@ lumen; anything else must be written `CODE:ISSUER` with the issuer's full
 `G...` address. A bare code is rejected rather than matched loosely: asset
 codes are **not unique** on Stellar — anyone can issue an asset named `USDC` —
 and an issuer-less match could present a counterfeit asset as the real one.
+The only bare codes accepted are `USDC` and `USDT0`, and only with their issuer
+configured in `LUMEN_USDC_ISSUER` / `LUMEN_USDT0_ISSUER`
+([Stablecoins and other issued assets](#stablecoins-and-other-issued-assets)).
 For the same reason, the machine-readable outputs always render issued assets
 with their full issuer. A native filter (`native`/`XLM`) also keeps account
 merges — a merge moves exclusively the native lumen, and hiding it would
@@ -818,7 +891,10 @@ goes red until someone re-assesses it.
 
 `scripts/testnet-smoke.sh` is an opt-in end-to-end exercise against real
 testnet Horizon (Friendbot funding, a create + payment with an id memo, then
-invariant checks over `history`, `--json`, `--summary`, and `tx`). It is
+invariant checks over `history`, `--json`, `--summary`, and `tx`, and an
+issued-asset leg: a trustline, a payment of a throwaway `USDT0` issued by one
+of its own accounts, and the refusal of a payment to an account with no
+trustline). It is
 deliberately not in CI — a public network is a flake source, not a merge gate.
 Its `--record` flag refreshes `internal/cli/testdata/live_payments_page.json`,
 the recorded real-Horizon page that keeps the hand-built test fixtures honest.

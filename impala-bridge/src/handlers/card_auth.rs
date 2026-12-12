@@ -21,12 +21,12 @@ use log::{debug, error, info, warn};
 use sqlx::PgPool;
 use std::sync::Arc;
 
+use crate::cardkey::CardSigningKey;
 use crate::client_source::ClientSource;
 use crate::constants::{
     CARD_AUTH_DOMAIN_PREFIX, CARD_CHALLENGE_BYTES, CARD_CHALLENGE_MAX_OUTSTANDING,
-    CARD_CHALLENGE_TTL_SECS, CARD_SIGNATURE_MAX_BYTES, LOCKOUT_DURATION_SECS, LOCKOUT_THRESHOLD,
-    PREAUTH_SOURCE_MAX_REQUESTS, PREAUTH_SOURCE_WINDOW_SECS, RATE_LIMIT_MAX_REQUESTS,
-    RATE_LIMIT_WINDOW_SECS,
+    CARD_CHALLENGE_TTL_SECS, LOCKOUT_DURATION_SECS, LOCKOUT_THRESHOLD, PREAUTH_SOURCE_MAX_REQUESTS,
+    PREAUTH_SOURCE_WINDOW_SECS, RATE_LIMIT_MAX_REQUESTS, RATE_LIMIT_WINDOW_SECS,
 };
 use crate::error::AppError;
 use crate::models::{
@@ -38,9 +38,10 @@ use crate::telemetry::{token_exchange_outcome, AppMetrics};
 const MIN_CHALLENGE_LEN: usize = 8;
 const MAX_CHALLENGE_LEN: usize = 64;
 
-/// Uncompressed SEC1 P-256 public key: 0x04 || X(32) || Y(32).
-const UNCOMPRESSED_POINT_LEN: usize = 65;
-const UNCOMPRESSED_POINT_TAG: u8 = 0x04;
+/// The active card's account and keys, by card id: one bind. `auth_pubkey`
+/// (043) is NULL for a card with no P-384 authentication key.
+pub(crate) const CARD_SIGN_IN_LOOKUP_SQL: &str = "SELECT account_id, ec_pubkey, \
+     auth_pubkey::TEXT FROM card WHERE card_id = $1 AND is_delete = FALSE";
 
 /// Build the exact byte string the card signs:
 /// `CARD_AUTH_DOMAIN_PREFIX || accountId(16, RFC-4122 big-endian) || challenge`.
@@ -52,35 +53,21 @@ pub(crate) fn build_card_auth_message(account_id: &uuid::Uuid, challenge: &[u8])
     msg
 }
 
-/// Verify a card's ECDSA-SHA256 signature over the pinned card-auth message.
-///
-/// Pure function (unit-testable without Redis/Postgres). Rejects anything
-/// that is not a 65-byte uncompressed SEC1 point (compressed keys included —
-/// the card table stores 130-hex uncompressed keys per the contract), an
-/// out-of-bounds challenge, or an oversized DER signature.
-pub(crate) fn verify_card_signature(
-    ec_pubkey: &[u8],
+/// Verify a card's sign-in signature under the key its row names
+/// ([`CardSigningKey::from_row`]): the P-384 authentication key
+/// (`SIGN_AUTH_384`, SHA-384) when the card has one, otherwise the P-256 key
+/// (`SIGN_AUTH`, SHA-256). The message is the same for both.
+pub(crate) fn verify_card_signature_with(
+    key: &CardSigningKey,
     account_id: &uuid::Uuid,
     challenge: &[u8],
     signature_der: &[u8],
 ) -> bool {
-    if ec_pubkey.len() != UNCOMPRESSED_POINT_LEN || ec_pubkey[0] != UNCOMPRESSED_POINT_TAG {
-        return false;
-    }
     if challenge.len() < MIN_CHALLENGE_LEN || challenge.len() > MAX_CHALLENGE_LEN {
         return false;
     }
-    if signature_der.is_empty() || signature_der.len() > CARD_SIGNATURE_MAX_BYTES {
-        return false;
-    }
-
     let msg = build_card_auth_message(account_id, challenge);
-    aws_lc_rs::signature::UnparsedPublicKey::new(
-        &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
-        ec_pubkey,
-    )
-    .verify(&msg, signature_der)
-    .is_ok()
+    key.verify(&msg, signature_der)
 }
 
 /// Outstanding-challenge entry as stored in the card's Redis list:
@@ -221,6 +208,9 @@ async fn card_token_exchange_inner(
 
     crate::validate::validate_card_id(&payload.card_id)?;
     crate::validate::validate_hex_signature(&payload.signature)?;
+    if let Some(sig) = payload.signature_p384.as_deref().filter(|s| !s.is_empty()) {
+        crate::validate::validate_hex_signature_p384(sig)?;
+    }
 
     let card_id = payload.card_id;
     let lockout_id = format!("card:{card_id}");
@@ -263,18 +253,16 @@ async fn card_token_exchange_inner(
     }
 
     // Look up the active registered card (unique per migration 021)
-    let card_row = sqlx::query_as::<_, (String, String)>(
-        "SELECT account_id, ec_pubkey FROM card WHERE card_id = $1 AND is_delete = FALSE",
-    )
-    .bind(&card_id)
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| {
-        error!("card_auth: database error looking up card: {}", e);
-        AppError::InternalError("Database error".to_string())
-    })?;
+    let card_row = sqlx::query_as::<_, (String, String, Option<String>)>(CARD_SIGN_IN_LOOKUP_SQL)
+        .bind(&card_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| {
+            error!("card_auth: database error looking up card: {}", e);
+            AppError::InternalError("Database error".to_string())
+        })?;
 
-    let (account_id, ec_pubkey_hex) = match card_row {
+    let (account_id, ec_pubkey_hex, auth_pubkey_hex) = match card_row {
         Some(row) => row,
         None => {
             // Unknown identity: no key to guess against, not counted (same
@@ -295,15 +283,33 @@ async fn card_token_exchange_inner(
         AppError::Unauthorized
     })?;
 
-    let ec_pubkey = hex::decode(&ec_pubkey_hex).map_err(|_| {
-        error!(
-            "card_auth: registered ec_pubkey for card_id={} is not valid hex",
+    // The key this card signs in with: its P-384 authentication key when the
+    // row has one, and then ONLY that key (no downgrade to P-256).
+    let card_key = CardSigningKey::from_row(&ec_pubkey_hex, auth_pubkey_hex.as_deref())
+        .ok_or_else(|| {
+            error!(
+                "card_auth: registered key for card_id={} is not valid hex",
+                card_id
+            );
+            AppError::Unauthorized
+        })?;
+
+    // An applet 0.5 card signs the challenge with both keys and the client
+    // sends both; this card's row says which one counts. A card with a P-384
+    // key and no `signature_p384` offered nothing to verify: 401, and (like
+    // a missing challenge) not a guess, so no lockout increment.
+    let Some(signature_hex) = card_key.presented(
+        Some(payload.signature.as_str()),
+        payload.signature_p384.as_deref(),
+    )?
+    else {
+        warn!(
+            "card_auth: no signature for the key card_id={} signs in with",
             card_id
         );
-        AppError::Unauthorized
-    })?;
-
-    let signature = hex::decode(&payload.signature)
+        return Err(AppError::Unauthorized);
+    };
+    let signature = hex::decode(signature_hex)
         .map_err(|_| AppError::BadRequest("Invalid signature encoding".to_string()))?;
 
     // The card signed exactly one of the live challenges (newest first — the
@@ -312,7 +318,7 @@ async fn card_token_exchange_inner(
     let matched = candidates
         .iter()
         .find(|(_, challenge)| {
-            verify_card_signature(&ec_pubkey, &account_uuid, challenge, &signature)
+            verify_card_signature_with(&card_key, &account_uuid, challenge, &signature)
         })
         .map(|(entry, challenge)| (*entry, challenge.clone()));
 
@@ -362,10 +368,11 @@ async fn card_token_exchange_inner(
         &account_uuid,
         &account_id,
         &card_id,
-        &ec_pubkey,
+        &card_key,
         &challenge,
         crate::constants::DEVICE_KEY_PURPOSE_CARD_SIGN_IN,
         payload.pin_proof.as_deref(),
+        payload.pin_proof_p384.as_deref(),
         payload.device_key_id.as_deref(),
         payload.device_signature.as_deref(),
         &mut methods,
@@ -391,6 +398,200 @@ async fn card_token_exchange_inner(
 
 #[cfg(test)]
 mod tests {
+    /// Verify a card's ECDSA-SHA256 signature over the pinned card-auth message
+    /// under its P-256 key (`SIGN_AUTH`): the form of every card that has no
+    /// authentication key.
+    ///
+    /// Pure function (unit-testable without Redis/Postgres). Rejects anything
+    /// that is not a 65-byte uncompressed SEC1 point (compressed keys included —
+    /// the card table stores 130-hex uncompressed keys per the contract), an
+    /// out-of-bounds challenge, or an oversized DER signature.
+    fn verify_card_signature(
+        ec_pubkey: &[u8],
+        account_id: &uuid::Uuid,
+        challenge: &[u8],
+        signature_der: &[u8],
+    ) -> bool {
+        verify_card_signature_with(
+            &CardSigningKey::p256(ec_pubkey),
+            account_id,
+            challenge,
+            signature_der,
+        )
+    }
+
+    /// Applet 0.5: a card with a P-384 authentication key signs in with
+    /// `SIGN_AUTH_384` (same message, SHA-384) and with nothing else.
+    #[test]
+    fn a_card_with_an_authentication_key_signs_in_with_it_only() {
+        use crate::cardkey::tests::{test_card, ACCOUNT, CARD_ID};
+        let card = test_card(ACCOUNT, CARD_ID);
+        let account = uuid::Uuid::parse_str(ACCOUNT).unwrap();
+        let challenge = [0x5au8; 32];
+        let msg = build_card_auth_message(&account, &challenge);
+        let by_auth = card.auth.sign(&msg);
+        let by_ec = card.ec.sign(&msg);
+
+        let upgraded = CardSigningKey::from_row(&card.ec_hex, Some(&card.auth_hex)).unwrap();
+        assert!(verify_card_signature_with(
+            &upgraded, &account, &challenge, &by_auth
+        ));
+        assert!(!verify_card_signature_with(
+            &upgraded, &account, &challenge, &by_ec
+        ));
+        assert!(!verify_card_signature_with(
+            &upgraded,
+            &account,
+            &[0x5bu8; 32],
+            &by_auth
+        ));
+        // Challenge bounds are the applet's, whatever the key.
+        let short = [1u8; 7];
+        let sig = card.auth.sign(&build_card_auth_message(&account, &short));
+        assert!(!verify_card_signature_with(
+            &upgraded, &account, &short, &sig
+        ));
+
+        // The same card before its key was registered: P-256, as ever.
+        let legacy = CardSigningKey::from_row(&card.ec_hex, None).unwrap();
+        assert!(verify_card_signature_with(
+            &legacy, &account, &challenge, &by_ec
+        ));
+        assert!(!verify_card_signature_with(
+            &legacy, &account, &challenge, &by_auth
+        ));
+
+        // A PIN proof follows the same key, and is not a sign-in signature.
+        let pin_msg = crate::mfa::build_pin_proof_message(&account, &challenge);
+        let pin_by_auth = card.auth.sign(&pin_msg);
+        let pin_by_ec = card.ec.sign(&pin_msg);
+        assert!(crate::mfa::verify_pin_proof(
+            &upgraded,
+            &account,
+            &challenge,
+            &pin_by_auth
+        ));
+        assert!(!crate::mfa::verify_pin_proof(
+            &upgraded, &account, &challenge, &pin_by_ec
+        ));
+        assert!(!crate::mfa::verify_pin_proof(
+            &upgraded, &account, &challenge, &by_auth
+        ));
+        assert!(!verify_card_signature_with(
+            &upgraded,
+            &account,
+            &challenge,
+            &pin_by_auth
+        ));
+        assert!(crate::mfa::verify_pin_proof(
+            &legacy, &account, &challenge, &pin_by_ec
+        ));
+    }
+
+    /// Every path that verifies a card's signature reads `auth_pubkey` next
+    /// to `ec_pubkey` and builds its key through `CardSigningKey::from_row`:
+    /// a path that read `ec_pubkey` alone would be the downgrade.
+    #[test]
+    fn every_card_verification_path_reads_the_authentication_key() {
+        assert_eq!(
+            CARD_SIGN_IN_LOOKUP_SQL,
+            "SELECT account_id, ec_pubkey, auth_pubkey::TEXT FROM card \
+             WHERE card_id = $1 AND is_delete = FALSE"
+        );
+        assert_eq!(
+            crate::mfa::handlers::STEP_UP_CARD_LOOKUP_SQL,
+            "SELECT ec_pubkey, auth_pubkey::TEXT FROM card \
+             WHERE card_id = $1 AND account_id = $2 AND is_delete = FALSE"
+        );
+        assert_eq!(
+            crate::sep10::backend::CARD_KEYS_BY_STELLAR_ADDRESS_SQL,
+            "SELECT card_id, ec_pubkey, auth_pubkey::TEXT FROM card \
+             WHERE stellar_address = $1::bpchar AND is_delete = FALSE"
+        );
+        for (name, src) in [
+            ("card_auth.rs", include_str!("card_auth.rs")),
+            ("mfa/handlers.rs", include_str!("../mfa/handlers.rs")),
+            ("sep10/backend.rs", include_str!("../sep10/backend.rs")),
+            ("mfa/mod.rs", include_str!("../mfa/mod.rs")),
+        ] {
+            let body = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+            assert!(
+                !body.contains("ECDSA_P256_SHA256_ASN1"),
+                "{name} names a curve: verification goes through sigsuite"
+            );
+            assert!(
+                !body.contains("CardSigningKey::p256("),
+                "{name} builds a P-256 card key outside from_row"
+            );
+        }
+        for src in [
+            include_str!("card_auth.rs"),
+            include_str!("../mfa/handlers.rs"),
+            include_str!("../sep10/backend.rs"),
+        ] {
+            assert!(src.contains("CardSigningKey::from_row("));
+        }
+        // Which of the two signatures a client sent counts is decided by
+        // `CardSigningKey::presented` and nowhere else: the sign-in signature
+        // (card_auth, step-up) and every PIN proof (the shared collector,
+        // step-up).
+        let non_test = |src: &'static str| src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(
+            non_test(include_str!("card_auth.rs"))
+                .matches(".presented(")
+                .count(),
+            1
+        );
+        assert_eq!(
+            non_test(include_str!("../mfa/handlers.rs"))
+                .matches(".presented(")
+                .count(),
+            2
+        );
+        assert_eq!(
+            non_test(include_str!("../mfa/mod.rs"))
+                .matches(".presented(")
+                .count(),
+            1
+        );
+        for src in [
+            non_test(include_str!("card_auth.rs")),
+            non_test(include_str!("../mfa/handlers.rs")),
+            non_test(include_str!("../mfa/mod.rs")),
+            non_test(include_str!("../sep10/backend.rs")),
+        ] {
+            // No path reads a PIN proof field directly.
+            assert!(!src.contains("pin_proof.filter("));
+            assert!(!src.contains("pin_proof.as_deref().filter("));
+            assert!(!src.contains("hex::decode(&payload.signature)"));
+        }
+    }
+
+    /// The wire: a client that knows nothing of P-384 sends what it always
+    /// sent; an applet 0.5 client adds the `_p384` twins.
+    #[test]
+    fn sign_in_requests_take_both_signatures_and_old_bodies_still_parse() {
+        let old: CardTokenExchangeRequest =
+            serde_json::from_str(r#"{"card_id":"00","signature":"3044"}"#).unwrap();
+        assert!(old.signature_p384.is_none() && old.pin_proof_p384.is_none());
+        let new: CardTokenExchangeRequest = serde_json::from_str(
+            r#"{"card_id":"00","signature":"3044","signature_p384":"3064",
+                "pin_proof":"3045","pin_proof_p384":"3065"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.signature_p384.as_deref(), Some("3064"));
+        assert_eq!(new.pin_proof_p384.as_deref(), Some("3065"));
+        let sep10: crate::models::Sep10TokenRequest =
+            serde_json::from_str(r#"{"transaction":"AAAA","pin_proof_p384":"3065"}"#).unwrap();
+        assert_eq!(sep10.pin_proof_p384.as_deref(), Some("3065"));
+        let step: crate::mfa::handlers::StepUpRequest = serde_json::from_str(
+            r#"{"mfa_type":"card","signature":"3044","signature_p384":"3064"}"#,
+        )
+        .unwrap();
+        assert_eq!(step.signature_p384.as_deref(), Some("3064"));
+        assert!(step.pin_proof_p384.is_none());
+    }
+
     use super::*;
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
@@ -444,6 +645,7 @@ mod tests {
         use crate::offline::signable::{card_cert_message, cert_id_hex, currency_tag, tests as v};
         let point: [u8; 65] = hex::decode(v::G_POINT_HEX).unwrap().try_into().unwrap();
         let msg = card_cert_message(
+            crate::constants::CARD_CERT_VERSION,
             &v::PROGRAM,
             &uuid::Uuid::parse_str(v::ACCOUNT).unwrap(),
             currency_tag("USDC").unwrap(),

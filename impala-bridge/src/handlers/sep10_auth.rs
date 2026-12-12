@@ -225,6 +225,9 @@ pub struct Sep10PostBody {
     /// PIN proof and/or a phone device-key assertion over the challenge hash
     /// (`docs/mfa-card-pin-biometrics.md` §5.1).
     pub pin_proof: Option<String>,
+    /// The PIN proof by the card's P-384 authentication key, beside the
+    /// P-256 one (`docs/pqc-p384.md` §4.4).
+    pub pin_proof_p384: Option<String>,
     pub device_key_id: Option<String>,
     pub device_signature: Option<String>,
 }
@@ -278,17 +281,18 @@ where
         let bytes = axum::body::Bytes::from_request(req, state)
             .await
             .map_err(IntoResponse::into_response)?;
-        let (transaction, pin_proof, device_key_id, device_signature) = if form {
+        let (transaction, pin_proof, pin_proof_p384, device_key_id, device_signature) = if form {
             // Extras are JSON-only: a form sign-in is a bare card tap.
             let tx = form_transaction(&bytes)
                 .ok_or_else(|| body_error("the form body needs exactly one transaction field"))?;
-            (tx, None, None, None)
+            (tx, None, None, None, None)
         } else {
             let req = serde_json::from_slice::<Sep10TokenRequest>(&bytes)
                 .map_err(|_| body_error("the JSON body needs a transaction string"))?;
             (
                 req.transaction,
                 req.pin_proof,
+                req.pin_proof_p384,
                 req.device_key_id,
                 req.device_signature,
             )
@@ -299,6 +303,7 @@ where
         Ok(Sep10PostBody {
             transaction,
             pin_proof,
+            pin_proof_p384,
             device_key_id,
             device_signature,
         })
@@ -484,9 +489,12 @@ async fn sep10_token_inner(
                 &address,
                 &account_id,
                 &issued.hash,
-                body.pin_proof.as_deref(),
-                body.device_key_id.as_deref(),
-                body.device_signature.as_deref(),
+                crate::sep10::backend::CardExtras {
+                    pin_proof: body.pin_proof.as_deref(),
+                    pin_proof_p384: body.pin_proof_p384.as_deref(),
+                    device_key_id: body.device_key_id.as_deref(),
+                    device_signature: body.device_signature.as_deref(),
+                },
             )
             .await?,
     );
@@ -638,9 +646,7 @@ mod tests {
             _stellar_address: &str,
             _account_id: &str,
             _hash: &[u8; 32],
-            _pin_proof: Option<&str>,
-            _device_key_id: Option<&str>,
-            _device_signature: Option<&str>,
+            _extras: crate::sep10::backend::CardExtras<'_>,
         ) -> Result<Vec<String>, AppError> {
             // The sign-in-order tests exercise a bare tap (no extras logged, so
             // the asserted call sequence is unchanged); the extras are verified

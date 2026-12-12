@@ -34,7 +34,8 @@ class NfcContactActivityTest {
     }
 
     /** The non-mutating set system dispatch may send (SELECT is not an applet INS and is checked separately). */
-    private val identityIns = setOf(0x64, 0x1E, 0x24, 0x34)
+    /** GET_VERSION, GET_USER_DATA, GET_EC_PUB_KEY, GET_PERSONALIZATION and, on applet 0.5, GET_AUTH_KEY: all reads. */
+    private val identityIns = setOf(0x64, 0x1E, 0x24, 0x34, 0x3C)
 
     @Test
     fun `system dispatch forwards identity to the registered listener and sends no state-changing INS`() {

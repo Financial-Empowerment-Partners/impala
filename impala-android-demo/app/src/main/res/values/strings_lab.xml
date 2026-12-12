@@ -36,6 +36,7 @@
     <string name="lab_group_certificate">Certificate</string>
     <string name="lab_group_counters">Counters</string>
     <string name="lab_group_stellar">Stellar key</string>
+    <string name="lab_group_auth_key">Authentication key (P-384)</string>
     <string name="lab_group_balance">Balance</string>
     <string name="lab_group_last_transfer">Last transfer</string>
     <string name="lab_group_steps">Read steps</string>
@@ -66,6 +67,9 @@
     <string name="lab_row_program">Program ID</string>
     <string name="lab_row_currency">Currency</string>
     <string name="lab_row_issuer_key">Issuer key fingerprint</string>
+    <string name="lab_row_issuer_alg">Issuer key curve</string>
+    <string name="lab_issuer_alg_p256">P-256 (certificate version 1)</string>
+    <string name="lab_issuer_alg_p384">P-384 (certificate version 2)</string>
     <string name="lab_row_cert_length">Certificate</string>
     <string name="lab_row_cert_id">cert_id</string>
     <string name="lab_row_cert_verified">Certificate check</string>
@@ -83,6 +87,7 @@
     <string name="lab_last_transfer_value">%1$s · counter %2$d · sequence %3$s · to %4$s</string>
     <string name="lab_cert_verified">Verified under the card\'s issuer key</string>
     <string name="lab_cert_not_verified">Does not verify under the card\'s issuer key</string>
+    <string name="lab_row_auth_key">Authentication key fingerprint</string>
     <string name="lab_row_stellar_address">Stellar address</string>
     <string name="lab_row_stellar_engine">Ed25519 engine</string>
     <string name="lab_row_stellar_binding">Vouched for by the card key</string>
@@ -130,6 +135,7 @@
     <string name="lab_doc_title_personalized">Personalized, not terminated</string>
     <string name="lab_doc_title_cert_card_issuer">Certificate verifies under the card\'s issuer key</string>
     <string name="lab_doc_title_stellar_key">Stellar key for SEP-10</string>
+    <string name="lab_doc_title_auth_key">P-384 authentication key</string>
     <string name="lab_doc_title_sep10_server">Server offers SEP-10 sign-in</string>
     <string name="lab_doc_title_issuer">Issuer matches this bridge</string>
     <string name="lab_doc_title_cert_bridge">Certificate verifies under this bridge\'s key</string>
@@ -172,13 +178,19 @@
     <string name="lab_doc_not_personalized_fix">Issue (personalize) the card before using it.</string>
     <string name="lab_doc_terminated">State %1$s: the card is terminated.</string>
     <string name="lab_doc_terminated_fix">A terminated card cannot be used again; issue a new one.</string>
-    <string name="lab_doc_cert_card_ok">Checked on this phone (ECDSA P-256).</string>
+    <string name="lab_doc_cert_card_ok">Checked on this phone (ECDSA P-256, certificate version 1).</string>
+    <string name="lab_doc_cert_card_ok_p384">Checked on this phone (ECDSA P-384, certificate version 2).</string>
     <string name="lab_doc_cert_card_bad">The certificate does not match the card\'s key, account or program.</string>
     <string name="lab_doc_cert_bad_fix">The card was personalized incorrectly; reissue it.</string>
     <string name="lab_doc_stellar_ok">The card holds a Stellar key (%1$s engine); the card key vouches for it and its proof of possession verifies, both checked on this phone.</string>
     <string name="lab_doc_stellar_bad">The card\'s Stellar key does not verify for this card and account.</string>
     <string name="lab_doc_stellar_none">This card has no Stellar key: it signs in with the card challenge.</string>
     <string name="lab_doc_stellar_unbound">The Stellar key is not bound yet: the card is not personalized.</string>
+    <string name="lab_doc_auth_ok">The card holds a P-384 authentication key; the card\'s P-256 key vouches for it and its proof of possession verifies, both checked on this phone. The card signs in with both keys, and a bridge that has this key registered goes by it alone.</string>
+    <string name="lab_doc_auth_bad">The card\'s P-384 authentication key does not verify for this card and account.</string>
+    <string name="lab_doc_auth_none">This card has no P-384 authentication key (its hardware has no P-384): it signs in with its P-256 key.</string>
+    <string name="lab_doc_auth_old_applet">Applet %1$s is older than 0.5 and has no P-384 authentication key: the card signs in with its P-256 key.</string>
+    <string name="lab_doc_auth_unbound">The authentication key is not bound yet: the card is not personalized.</string>
     <string name="lab_doc_sep10_offered">%1$s publishes a signing key and a web-auth endpoint: this card signs in with SEP-10.</string>
     <string name="lab_doc_sep10_offered_legacy_card">%1$s offers SEP-10, but this card has no Stellar key: it signs in with the card challenge.</string>
     <string name="lab_doc_sep10_not_offered">%1$s does not offer SEP-10 (%2$s): this card signs in with the card challenge.</string>
@@ -190,6 +202,7 @@
     <string name="lab_doc_issuer_mismatch_fix">A login-only card (for example one issued with a test issuer): it can sign in, but this bridge will not redeem or credit it.</string>
     <string name="lab_doc_cert_bridge_ok">Checked on this phone against the bridge\'s public key.</string>
     <string name="lab_doc_cert_bridge_bad">The bridge\'s key did not certify this card.</string>
+    <string name="lab_doc_cert_bridge_other_curve">This card was certified by a %1$s issuer key and the bridge\'s issuer key is %2$s: the bridge\'s key did not certify this card.</string>
     <string name="lab_doc_bridge_card_certified">The bridge has this card and holds its certificate.</string>
     <string name="lab_doc_bridge_card_known">The bridge has this card.</string>
     <string name="lab_doc_bridge_card_missing">The bridge answered HTTP %1$s: the card is not registered, or the offline lane is not deployed.</string>
@@ -242,6 +255,7 @@
     <string name="lab_row_schema">Schema version</string>
     <string name="lab_row_bridge_program">Bridge program ID</string>
     <string name="lab_row_bridge_issuer_fp">Bridge issuer key fingerprint</string>
+    <string name="lab_row_bridge_issuer_alg">Bridge issuer key curve</string>
     <string name="lab_row_bridge_operator_fp">Operator fingerprint</string>
     <string name="lab_issuer_configured">configured</string>
     <string name="lab_row_sep10">SEP-10 sign-in</string>

@@ -72,6 +72,30 @@ class RedemptionFlowTest {
     }
 
     @Test
+    fun `a redemption under a P-384 issuer carries the issuer's longer certificate, and recovery rebuilds the same tuple`() {
+        val issuer = TestIssuer.p384()
+        val card = fundedCard(issuer, uuidBytes(), 500)
+        val identity = CardIdentity.read(card.sdk)
+        assertTrue(identity.personalization.p384Issuer)
+        val signable = RedemptionFlow.compose(identity, uuidBytes(), 200u, 10, 1)
+        val signed = RedemptionFlow.sign(card.sdk, identity, "1234".toCharArray(), signable)
+        // The certificate is the P-384 issuer's (more than 72 bytes of DER, at most 104) over the version-2 message...
+        assertEquals(Hex.encode(card.cert), signed.cardCertHex)
+        assertTrue(signed.cardCertHex.length in 146..208, "a P-384 DER signature: ${signed.cardCertHex.length / 2} bytes")
+        val certMessage = TransferProtocol.certMessage(issuer.programId, identity.accountId, identity.currency, identity.pubKey, TransferProtocol.CERT_VERSION_P384)
+        assertTrue(Jca.verifyP384(issuer.keys.public, certMessage, Hex.decode(signed.cardCertHex)))
+        // ...and the transfer signature is the card's P-256 key's, as under any issuer.
+        val xfer = TransferProtocol.xferMessage(issuer.programId, Hex.decode(signed.signableHex))
+        assertTrue(signed.signatureDerHex.length <= 144)
+        assertTrue(Jca.verifyP256(Jca.jcaPublicKey(card.pub65), xfer, Hex.decode(signed.signatureDerHex)))
+        assertEquals(signed, RedemptionFlow.recoverLastSigned(card.sdk, identity))
+        assertEquals(300L, card.sdk.getBalance())
+        // The tuple's bounds: a 72-byte signature, a 104-byte certificate, and no more.
+        assertFailsWith<IllegalArgumentException> { signed.copy(cardCertHex = "30".repeat(105)) }
+        assertFailsWith<IllegalArgumentException> { signed.copy(signatureDerHex = "30".repeat(73)) }
+    }
+
+    @Test
     fun `compose refuses zero amount, non-positive counter, stale send sequence and self recipient`() {
         val account = uuidBytes()
         val card = personalizedCard(TestIssuer(), account)

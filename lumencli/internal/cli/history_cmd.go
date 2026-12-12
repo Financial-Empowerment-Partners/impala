@@ -46,7 +46,7 @@ func (a *App) runHistory(opts netcfg.Options, args []string) int {
 	fs.BoolVar(&f.sent, "sent", false, "only entries where this account sent funds")
 	fs.BoolVar(&f.received, "received", false, "only entries where this account received funds")
 	fs.StringVar(&f.counterparty, "counterparty", "", "only entries with this counterparty (G... account, or exact M... muxed address)")
-	fs.StringVar(&f.asset, "asset", "", "only entries moving this asset: native | XLM | CODE:ISSUER")
+	fs.StringVar(&f.asset, "asset", "", "only entries moving this asset: native | XLM | USDC | USDT0 | CODE:ISSUER")
 	fs.StringVar(&f.since, "since", "", "only entries at or after this time: YYYY-MM-DD (UTC) or RFC3339")
 	fs.StringVar(&f.until, "until", "", "only entries up to this time: YYYY-MM-DD (UTC, whole day) or RFC3339")
 	fs.BoolVar(&f.summary, "summary", false, "print per-asset totals over the (filtered) range instead of the listing")
@@ -144,7 +144,7 @@ func (a *App) validateHistoryFlags(f *historyFlags) (*historyFilter, int) {
 		filter.counterparty = cp
 	}
 	if f.asset != "" {
-		spec, err := parseAssetSpec(f.asset)
+		spec, err := parseAssetSpec(f.asset, a.getenv)
 		if err != nil {
 			return nil, a.fail("%v", err)
 		}

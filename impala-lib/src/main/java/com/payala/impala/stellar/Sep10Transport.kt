@@ -46,9 +46,16 @@ class Sep10PostExtras(
     val pinProofHex: String? = null,
     val deviceKeyId: String? = null,
     val deviceSignatureHex: String? = null,
+    /**
+     * The PIN proof's twin under the card's P-384 authentication key
+     * (`docs/pqc-p384.md` §4.4), sent beside [pinProofHex] by a card that
+     * holds one. Null for any other card: the field is then left out and the
+     * body is what it always was.
+     */
+    val pinProofP384Hex: String? = null,
 ) {
     val isEmpty: Boolean
-        get() = pinProofHex == null && deviceKeyId == null && deviceSignatureHex == null
+        get() = pinProofHex == null && deviceKeyId == null && deviceSignatureHex == null && pinProofP384Hex == null
 
     /** The extra JSON fields (with leading commas), or "" when empty. */
     internal fun jsonTail(): String {
@@ -56,6 +63,7 @@ class Sep10PostExtras(
         pinProofHex?.let { sb.append(",\"pin_proof\":").append(MiniJson.quote(it)) }
         deviceKeyId?.let { sb.append(",\"device_key_id\":").append(MiniJson.quote(it)) }
         deviceSignatureHex?.let { sb.append(",\"device_signature\":").append(MiniJson.quote(it)) }
+        pinProofP384Hex?.let { sb.append(",\"pin_proof_p384\":").append(MiniJson.quote(it)) }
         return sb.toString()
     }
 

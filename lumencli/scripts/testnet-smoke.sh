@@ -5,8 +5,9 @@
 #
 # This script talks to live network services and is NEVER run in CI — it is a
 # manual, opt-in check for a developer machine, proving the wallet works end
-# to end: fund, create, send, history (text/JSON/CSV/summary), tx lookup, and
-# (best-effort) --follow streaming.
+# to end: fund, create, send, history (text/JSON/CSV/summary), tx lookup, an
+# issued-asset leg (trustline add/remove, send --asset), and (best-effort)
+# --follow streaming.
 #
 # Requires: go, jq, curl.
 #
@@ -159,6 +160,43 @@ if [ -n "$TX_HASH" ]; then
 else
   bad "could not determine the payment's tx hash"
 fi
+
+# Issued assets. A is the issuer of a throwaway asset named USDT0 — a
+# five-character code, so it travels as credit_alphanum12 like the real one —
+# and the alias resolves to A through $LUMEN_USDT0_ISSUER. Nothing here touches
+# the real USDT0: the issuer is the asset, and this issuer is a test account.
+note "issued asset: A refuses to pay B, which has no trustline yet"
+export LUMEN_USDT0_ISSUER="$ADDR_A"
+if NO_TRUST="$(LUMEN_SECRET="$SEED_A" ./lumencli "${NET[@]}" send --asset USDT0 --to "$ADDR_B" --amount 5 2>&1)"; then
+  bad "send --asset USDT0 to an account with no trustline succeeded"
+else
+  assert_contains "refusal" "$NO_TRUST" "has no trustline for USDT0 (issuer $ADDR_A)"
+fi
+
+note "issued asset: B opens a trustline, A pays B 5 USDT0"
+TRUST_OUT="$(LUMEN_SECRET="$SEED_B" ./lumencli "${NET[@]}" trustline add --asset USDT0)"
+assert_contains "trustline add" "$TRUST_OUT" "Trustline added for USDT0 (issuer $ADDR_A)"
+LUMEN_SECRET="$SEED_A" ./lumencli "${NET[@]}" send --asset USDT0 --to "$ADDR_B" --amount 5
+
+BAL=""
+for _ in $(seq 1 30); do
+  BAL="$(./lumencli "${NET[@]}" balance "$ADDR_B" 2>/dev/null || true)"
+  if grep -q 'USDT0 .*5\.0000000' <<<"$BAL"; then break; fi
+  sleep 2
+done
+assert_contains "balance" "$BAL" "5.0000000  (issuer $ADDR_A)"
+
+USDT0_JSON="$(./lumencli "${NET[@]}" history "$ADDR_B" --asset USDT0 --json | head -n1)"
+assert_eq "usdt0 json .amount"       "$(jq -r '.amount'       <<<"$USDT0_JSON")" "5.0000000"
+assert_eq "usdt0 json .asset.type"   "$(jq -r '.asset.type'   <<<"$USDT0_JSON")" "credit_alphanum12"
+assert_eq "usdt0 json .asset.code"   "$(jq -r '.asset.code'   <<<"$USDT0_JSON")" "USDT0"
+assert_eq "usdt0 json .asset.issuer" "$(jq -r '.asset.issuer' <<<"$USDT0_JSON")" "$ADDR_A"
+
+note "issued asset: B returns the 5 USDT0 to its issuer and closes the trustline"
+LUMEN_SECRET="$SEED_B" ./lumencli "${NET[@]}" send --asset USDT0 --to "$ADDR_A" --amount 5
+CLOSE_OUT="$(LUMEN_SECRET="$SEED_B" ./lumencli "${NET[@]}" trustline remove --asset USDT0)"
+assert_contains "trustline remove" "$CLOSE_OUT" "Trustline removed for USDT0 (issuer $ADDR_A)"
+unset LUMEN_USDT0_ISSUER
 
 # --follow is BEST-EFFORT: streams can be flaky, so a miss prints a WARNING
 # and the script continues — it never fails on this leg.

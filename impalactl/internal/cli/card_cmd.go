@@ -11,7 +11,7 @@ import (
 )
 
 var cardSubcommands = []string{
-	"info --card tcp:HOST:PORT [--aid HEX]   Read-only: applet, ids, state, Stellar key, PIN policy",
+	"info --card tcp:HOST:PORT [--aid HEX]   Read-only: applet, ids, state, Stellar key, P-384 key, PIN policy",
 	"setup --card tcp:HOST:PORT --account UUID [--currency XLM|USDC|USDT0] [--card-minor-scale 0..7]",
 	"      [--initial-counter N] [--cap FILE] [--aid HEX]",
 	"                                        Issue a card (operator: admin or key-custodian; plus the holder's token)",
@@ -19,7 +19,7 @@ var cardSubcommands = []string{
 	"pin policy on|off --card SPEC           The holder: require / stop requiring the PIN to sign in",
 	"pin reset --card SPEC [--aid HEX]       With the 8-digit master PIN: set a new user PIN (unblocks it)",
 	"issuer show                             Is the card program configured (public)",
-	"issuer generate [--rotate] [--confirm-phrase P]",
+	"issuer generate [--alg p256|p384] [--rotate] [--confirm-phrase P]",
 	"                                        Create (or rotate) the program issuer key (generate-only)",
 }
 
@@ -62,6 +62,17 @@ type cardInfo struct {
 	UserVerification *cardInfoUV      `json:"user_verification"`
 	SignsIn          string           `json:"signs_in_with"`
 	Notes            []string         `json:"notes,omitempty"`
+	// Appended with applet 0.5 (docs/pqc-p384.md): the curve of the issuer
+	// key the card is bound to, and its P-384 authentication key (null for a
+	// card without one).
+	IssuerAlg string        `json:"issuer_alg,omitempty"`
+	AuthKey   *cardInfoAuth `json:"auth_key"`
+}
+
+type cardInfoAuth struct {
+	Alg       string `json:"alg"`
+	PublicKey string `json:"public_key"`
+	Bound     bool   `json:"bound"`
 }
 
 type cardInfoStellar struct {
@@ -106,6 +117,10 @@ func (a *App) runCardInfo(opts options, args []string) int {
 		ProgramID:  hex.EncodeToString(id.Personalization.ProgramID),
 		Certified:  id.Personalization.Certificate,
 		SignsIn:    "legacy card challenge (SIGN_AUTH)",
+		IssuerAlg:  id.Personalization.IssuerAlg,
+	}
+	if id.AuthKey != nil {
+		info.AuthKey = &cardInfoAuth{Alg: card.IssuerAlgP384, PublicKey: hex.EncodeToString(id.AuthKey.PublicKey), Bound: id.AuthKey.Bound()}
 	}
 	if info.Flags == nil {
 		info.Flags = []string{}
@@ -150,6 +165,9 @@ func (a *App) runCardInfo(opts options, args []string) int {
 		{"Program:", info.ProgramID},
 		{"Issuer certificate:", yesNo(info.Certified)},
 	}
+	if info.IssuerAlg != "" {
+		rows = append(rows, [2]string{"Issuer curve:", info.IssuerAlg})
+	}
 	if info.StellarKey != nil {
 		bound := "bound to the card key"
 		if !info.StellarKey.Bound {
@@ -159,6 +177,16 @@ func (a *App) runCardInfo(opts options, args []string) int {
 			info.StellarKey.Address, info.StellarKey.Engine, bound)})
 	} else {
 		rows = append(rows, [2]string{"Stellar key:", "none"})
+	}
+	if info.AuthKey != nil {
+		bound := "bound to the card key"
+		if !info.AuthKey.Bound {
+			bound = "not yet bound (personalize the card)"
+		}
+		rows = append(rows, [2]string{"P-384 key:", fmt.Sprintf("%s (%s; signs sign-in challenges and PIN proofs beside the P-256 key)",
+			info.AuthKey.PublicKey, bound)})
+	} else {
+		rows = append(rows, [2]string{"P-384 key:", "none (the card signs in with its P-256 key)"})
 	}
 	if uv != nil {
 		rows = append(rows, [2]string{"User PIN:", uvText(uv)})

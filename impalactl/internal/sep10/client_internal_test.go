@@ -2,6 +2,7 @@ package sep10
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -48,5 +49,23 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	he, ok := err.(*HTTPError)
 	if !ok || he.Status != http.StatusFound {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// The MFA extras that ride the signed challenge: pin_proof_p384 is sent
+// beside pin_proof by a card with a P-384 authentication key
+// (docs/pqc-p384.md §4.4) and left out otherwise, so the body of every other
+// card is what it always was.
+func TestExtrasBodies(t *testing.T) {
+	for want, x := range map[string]Extras{
+		`{}`:                 {},
+		`{"pin_proof":"30"}`: {PinProof: "30"},
+		`{"pin_proof":"30","pin_proof_p384":"31"}`:      {PinProof: "30", PinProofP384: "31"},
+		`{"device_key_id":"k","device_signature":"32"}`: {DeviceKeyID: "k", DeviceSignature: "32"},
+	} {
+		got, err := json.Marshal(x)
+		if err != nil || string(got) != want {
+			t.Errorf("extras\n got %s\nwant %s (%v)", got, want, err)
+		}
 	}
 }

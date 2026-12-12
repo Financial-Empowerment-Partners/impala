@@ -8,7 +8,7 @@ import (
 	"lumencli/internal/wallet"
 )
 
-// runReceive prints the address others should send XLM to. Receiving needs no
+// runReceive prints the address others should send funds to. Receiving needs no
 // transaction — funds sent to the address simply arrive. The address can be
 // given with --address, or derived offline from a secret seed.
 func (a *App) runReceive(opts netcfg.Options, args []string) int {
@@ -40,5 +40,7 @@ func (a *App) runReceive(opts netcfg.Options, args []string) int {
 	fmt.Fprintln(a.err, "\nReceiving requires no transaction — funds sent here arrive automatically.")
 	fmt.Fprintln(a.err, "If this account is brand new, the first payment must use 'account create'")
 	fmt.Fprintln(a.err, "with a starting balance, not 'send'.")
+	fmt.Fprintln(a.err, "To receive USDC, USDT0 or another issued asset at this address, open a")
+	fmt.Fprintln(a.err, "trustline for it first: lumencli trustline add --asset <asset>")
 	return 0
 }

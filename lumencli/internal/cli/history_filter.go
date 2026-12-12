@@ -92,39 +92,16 @@ func parseCounterparty(s string) (string, error) {
 	return v, nil
 }
 
-// assetSpec is a fully-qualified asset filter: the native lumen, or an issued
-// asset as CODE:ISSUER.
+// assetSpec is a fully-qualified asset — the native lumen, or an issued asset
+// as CODE:ISSUER — as parsed from --asset by parseAssetSpec (asset.go). It is
+// the history filter's predicate and what send and trustline act on.
 type assetSpec struct {
 	native bool
 	code   string
 	issuer string
-}
-
-// parseAssetSpec parses --asset. "native" and "XLM" mean the native lumen;
-// anything else must be CODE:ISSUER. A bare code without an issuer is
-// rejected rather than matched loosely: asset codes are not unique on
-// Stellar, and an issuer-less match could present a counterfeit asset as the
-// real one.
-func parseAssetSpec(s string) (*assetSpec, error) {
-	v := strings.TrimSpace(s)
-	switch strings.ToUpper(v) {
-	case "":
-		return nil, fmt.Errorf("--asset requires a value: native, XLM, or CODE:ISSUER")
-	case "NATIVE", "XLM":
-		return &assetSpec{native: true}, nil
-	}
-	code, issuer, ok := strings.Cut(v, ":")
-	if !ok || code == "" {
-		return nil, fmt.Errorf(
-			"invalid asset %q: want native, XLM, or CODE:ISSUER (asset codes are not unique, so the issuer is required)", s)
-	}
-	if len(code) > 12 {
-		return nil, fmt.Errorf("invalid asset code %q: at most 12 characters", code)
-	}
-	if err := wallet.ValidateAddress(issuer); err != nil {
-		return nil, fmt.Errorf("invalid asset issuer in %q: %v", s, err)
-	}
-	return &assetSpec{code: code, issuer: issuer}, nil
+	// fromEnv names the variable the issuer was read from when the asset was
+	// given as a bare alias (USDC, USDT0); "" for an explicit CODE:ISSUER.
+	fromEnv string
 }
 
 // matches reports whether a matches the spec. The zero base.Asset (an entry

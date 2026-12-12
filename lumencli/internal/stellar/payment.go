@@ -21,17 +21,21 @@ import (
 // than the HTTP timeout and why the two must never be confused.
 const txTimeoutSeconds = 300
 
-// SendPayment sends a native XLM payment from source to destination and returns
-// the resulting transaction hash. memo is optional — a nil memo attaches none;
-// build one with ParseMemo.
-func (c *Client) SendPayment(source *keypair.Full, destination, amount string, memo Memo) (string, error) {
+// SendPayment sends a payment of asset — the native lumen for the zero Asset,
+// otherwise an issued asset such as USDC — from source to destination and
+// returns the resulting transaction hash. memo is optional — a nil memo
+// attaches none; build one with ParseMemo.
+//
+// An issued asset moves only between accounts that both hold a trustline for
+// it (the issuer itself aside); the network rejects the payment otherwise.
+func (c *Client) SendPayment(source *keypair.Full, destination, amount string, asset Asset, memo Memo) (string, error) {
 	if err := wallet.ValidateAddress(destination); err != nil {
 		return "", err
 	}
 	op := &txnbuild.Payment{
 		Destination: destination,
 		Amount:      amount,
-		Asset:       txnbuild.NativeAsset{},
+		Asset:       asset.txAsset(),
 	}
 	return c.buildSignSubmit(source, op, memo)
 }

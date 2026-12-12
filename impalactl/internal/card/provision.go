@@ -236,25 +236,30 @@ func CurrencyCode(tag []byte) string {
 }
 
 // CertMessage is the 114-byte CERT message the issuer signs:
-// "IMPALA-CERT:" ‖ 0x01 ‖ programId(16) ‖ account(16) ‖ currency(4) ‖
-// cardPub(65).
-func CertMessage(programID, account, currency, cardPub []byte) ([]byte, error) {
+// "IMPALA-CERT:" ‖ version ‖ programId(16) ‖ account(16) ‖ currency(4) ‖
+// cardPub(65). The version follows the issuer's curve and nothing else
+// (docs/pqc-p384.md §5.2): 0x01 for a P-256 issuer (ECDSA/SHA-256), 0x02 for
+// a P-384 one (ECDSA/SHA-384). The certified key is the P-256 card key in both.
+func CertMessage(version byte, programID, account, currency, cardPub []byte) ([]byte, error) {
+	if version != CertVersionP256 && version != CertVersionP384 {
+		return nil, fmt.Errorf("CERT message: unknown version 0x%02x", version)
+	}
 	if len(programID) != 16 || len(account) != 16 || len(currency) != 4 || len(cardPub) != 65 || cardPub[0] != 0x04 {
 		return nil, errors.New("CERT message: program id 16, account 16, currency 4, card key 65 bytes")
 	}
 	out := make([]byte, 0, 114)
 	out = append(out, "IMPALA-CERT:"...)
-	out = append(out, 0x01)
+	out = append(out, version)
 	out = append(out, programID...)
 	out = append(out, account...)
 	out = append(out, currency...)
 	return append(out, cardPub...), nil
 }
 
-// CertID is SHA-256 of the CERT message: the bridge's registry key of a card
-// certificate.
-func CertID(programID, account, currency, cardPub []byte) ([]byte, error) {
-	m, err := CertMessage(programID, account, currency, cardPub)
+// CertID is SHA-256 of the CERT message (for both versions): the bridge's
+// registry key of a card certificate.
+func CertID(version byte, programID, account, currency, cardPub []byte) ([]byte, error) {
+	m, err := CertMessage(version, programID, account, currency, cardPub)
 	if err != nil {
 		return nil, err
 	}
@@ -278,4 +283,32 @@ func ProofMessage(account, cardID, ecPub []byte) []byte {
 	out = append(out, account...)
 	out = append(out, cardID...)
 	return append(out, ecPub...)
+}
+
+// AuthBindingMessage is AKEY message 0x01 (142 bytes), signed by the card's
+// P-256 key with ECDSA/SHA-256 (docs/pqc-p384.md §4.3):
+// "IMPALA-AKEY:" ‖ 0x01 ‖ account(16) ‖ cardId(16) ‖ authPub(97).
+func AuthBindingMessage(account, cardID, authPub []byte) ([]byte, error) {
+	if len(account) != 16 || len(cardID) != 16 || len(authPub) != P384PubKeyLength || authPub[0] != 0x04 {
+		return nil, errors.New("AKEY binding message: account 16, card id 16, authentication key 97 bytes")
+	}
+	out := append(make([]byte, 0, 142), "IMPALA-AKEY:"...)
+	out = append(out, 0x01)
+	out = append(out, account...)
+	out = append(out, cardID...)
+	return append(out, authPub...), nil
+}
+
+// AuthProofMessage is AKEY message 0x02 (110 bytes), signed by the card's
+// P-384 authentication key with ECDSA/SHA-384:
+// "IMPALA-AKEY:" ‖ 0x02 ‖ account(16) ‖ cardId(16) ‖ ecPub(65).
+func AuthProofMessage(account, cardID, ecPub []byte) ([]byte, error) {
+	if len(account) != 16 || len(cardID) != 16 || len(ecPub) != P256PubKeyLength || ecPub[0] != 0x04 {
+		return nil, errors.New("AKEY proof message: account 16, card id 16, card key 65 bytes")
+	}
+	out := append(make([]byte, 0, 110), "IMPALA-AKEY:"...)
+	out = append(out, 0x02)
+	out = append(out, account...)
+	out = append(out, cardID...)
+	return append(out, ecPub...), nil
 }

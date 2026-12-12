@@ -6,6 +6,8 @@ import com.impala.sdk.apdu4j.BIBOException
 import com.impala.sdk.flows.CardAuthFlow
 import com.impala.sdk.flows.Hex
 import com.impala.sdk.flows.UuidBytes
+import com.impala.jcardsim.jc31.CardPlatform
+import com.impala.sdk.models.AuthCardKey
 import com.impala.sdk.models.ImpalaUser
 import com.impala.sdk.models.PersonalizationProtocol
 import com.impala.sdk.models.TransferProtocol
@@ -25,9 +27,21 @@ class IssuanceCeremonyTest {
     private val account = UUID.randomUUID().toString()
     private val kmk = ByteArray(16) { (0x70 + it).toByte() }
 
-    private fun freshCard(): SimulatorBibo = SimulatorBibo(
-        installParams = PersonalizationProtocol.installParams(enforce = true, keys = null, pins = null, program = null)
+    private fun freshCard(platform: CardPlatform? = null): SimulatorBibo = SimulatorBibo(
+        installParams = PersonalizationProtocol.installParams(enforce = true, keys = null, pins = null, program = null),
+        platform = platform
     )
+
+    /** Records the plain (CLA 00) and secured (CLA 84) commands a ceremony sends, as `CLA INS P1` hex. */
+    private class Recording(private val inner: BIBO) : BIBO {
+        val sent = mutableListOf<String>()
+        override fun transceive(bytes: ByteArray?): ByteArray? {
+            val b = bytes!!
+            sent += "%02X %02X %02X".format(b[0].toInt() and 0xFF, b[1].toInt() and 0xFF, b[2].toInt() and 0xFF)
+            return inner.transceive(b)
+        }
+        override fun close() {}
+    }
 
     private fun config() = IssuanceConfig(
         accountId = account, currency = "XLM", kmk = kmk,
@@ -60,6 +74,11 @@ class IssuanceCeremonyTest {
             val sig = CardAuthFlow.sign(sdk, "11".repeat(32))
             val msg = "IMPALA-AUTH:".encodeToByteArray() + UuidBytes.parse(account) + Hex.decode("11".repeat(32))
             assertTrue(Jca.verifyP256(Jca.jcaPublicKey(pub), msg, Hex.decode(sig)))
+            // The card has a P-384 authentication key (applet 0.5): a sign-in carries both signatures.
+            val authKey = sdk.getAuthKey()!!
+            val both = CardAuthFlow.signBoth(sdk, "11".repeat(32))
+            assertTrue(Jca.verifyP256(Jca.jcaPublicKey(pub), msg, Hex.decode(both.signatureHex)))
+            assertTrue(Jca.verifyP384(Jca.jcaPublicKey384(authKey.publicKey), msg, Hex.decode(both.signature384Hex!!)))
 
             // The card row was registered with no rsa_pubkey, under the holder's token.
             assertEquals(account, bridge.cards[record.cardId]!!.first)
@@ -72,7 +91,199 @@ class IssuanceCeremonyTest {
             assertEquals(stellar.address, bridge.stellarKeys[record.cardId])
             assertEquals(stellar.address, record.stellarAddress)
             assertTrue(record.lines().contains("stellar_address=${stellar.address}"))
-            assertEquals(listOf("POST /card", "PUT /card/stellar-key"), bridge.requests.filter { it.path!!.startsWith("/card") && it.path != "/card-issuer" }.map { "${it.method} ${it.path}" })
+            // Step 10: and its P-384 authentication key, after the Stellar key.
+            assertEquals(Hex.encode(authKey.publicKey), bridge.authKeys[record.cardId])
+            assertEquals(Hex.encode(authKey.publicKey), record.authPubKeyHex)
+            assertTrue(record.lines().contains("auth_pubkey=${Hex.encode(authKey.publicKey)}"))
+            assertTrue(record.lines().contains("issuer_alg=p256"))
+            assertEquals(
+                listOf("POST /card", "PUT /card/stellar-key", "PUT /card/auth-key"),
+                bridge.requests.filter { it.path!!.startsWith("/card") && it.path != "/card-issuer" }.map { "${it.method} ${it.path}" }
+            )
+        }
+    }
+
+    @Test
+    fun `the ceremony sends the card these commands in this order`() {
+        // The order impalactl's Go port mirrors (its recorded sessions come from this tool).
+        // CLA INS P1; 80 50 / 84 82 open SCP03, 84 71 rotates to the per-card keys.
+        FakeBridge().use { bridge ->
+            val card = Recording(freshCard())
+            ceremony(card, bridge).run()
+            assertEquals(
+                listOf(
+                    "00 64 00",             // GET_VERSION
+                    "00 34 02",             // GET_PERSONALIZATION (wide)
+                    "00 2C 00",             // INITIALIZE
+                    "00 1E 00",             // GET_USER_DATA
+                    "00 24 00",             // GET_EC_PUB_KEY
+                    "80 50 00",             // INITIALIZE UPDATE under the per-card keys: the card's cryptogram does not verify (it is on its transport keys), so nothing more is sent
+                    "80 50 00", "84 82 33", // SCP03 on the transport keys
+                    "84 71 00",             // APPLET_UPDATE: rotate to the per-card keys
+                    "80 50 00", "84 82 33", // SCP03 on the per-card keys
+                    "84 72 01", "84 72 02", "84 72 03", // PERSONALIZE A, B, C
+                    "84 70 00", "84 70 00", // PROVISION_PIN master, user
+                    "00 34 02",             // GET_PERSONALIZATION read-back
+                    "00 37 00",             // GET_STELLAR_KEY
+                    "00 1E 00", "00 24 00", // ...its registration re-reads the identity
+                    "00 3C 00", "00 3C 01", // GET_AUTH_KEY key, proof
+                    "00 1E 00", "00 24 00", // ...its registration re-reads the identity
+                    "00 1E 00", "00 24 00"  // the record
+                ),
+                card.sent, card.sent.joinToString()
+            )
+        }
+    }
+
+    @Test
+    fun `a card without P-384 is issued as before and no authentication key is registered`() {
+        FakeBridge().use { bridge ->
+            val card = Recording(freshCard(CardPlatform.JC305_NO_P384))
+            val record = ceremony(card, bridge).run()
+            val sdk = ImpalaSDK(card)
+            assertTrue(sdk.getPersonalization().personalized)
+            assertEquals(null, record.authPubKeyHex)
+            assertFalse(record.lines().any { it.startsWith("auth_pubkey=") })
+            assertTrue(bridge.authKeys.isEmpty())
+            assertFalse(bridge.requests.any { it.path == "/card/auth-key" })
+            // One GET_AUTH_KEY (623D), no second part, and the Stellar key is registered as ever.
+            assertEquals(1, card.sent.count { it.startsWith("00 3C") })
+            assertEquals(1, bridge.stellarKeys.size)
+            // It signs in with its P-256 key.
+            val pub = sdk.getECPubKey().toByteArray()
+            val msg = "IMPALA-AUTH:".encodeToByteArray() + UuidBytes.parse(account) + Hex.decode("11".repeat(32))
+            assertTrue(Jca.verifyP256(Jca.jcaPublicKey(pub), msg, Hex.decode(CardAuthFlow.sign(sdk, "11".repeat(32)))))
+        }
+    }
+
+    @Test
+    fun `a lost authentication key registration does not fail the issuance, the card still signs in with its P-256 key, and a re-run finishes it`() {
+        FakeBridge().use { bridge ->
+            val bibo = freshCard()
+            bridge.authKeyFailure = 503
+            val notices = mutableListOf<String>()
+            val first = ceremony(bibo, bridge, notices).run()
+            assertFalse(first.alreadyIssued)
+            assertTrue(ImpalaSDK(bibo).getPersonalization().personalized, "the card is fully issued")
+            assertTrue(bridge.authKeys.isEmpty())
+            assertEquals(1, bridge.stellarKeys.size, "the Stellar key step is not affected")
+            assertTrue(notices.any { it.contains("PUT /card/auth-key refused (HTTP 503") && it.contains("signs in with its P-256 key") }, notices.joinToString())
+            assertFalse(notices.any { it.contains("cannot sign in") }, "the card is not locked out")
+            // What a bridge without the key goes by: the P-256 signature the card still sends.
+            val sdk = ImpalaSDK(bibo)
+            val both = CardAuthFlow.signBoth(sdk, "22".repeat(32))
+            val msg = "IMPALA-AUTH:".encodeToByteArray() + UuidBytes.parse(account) + Hex.decode("22".repeat(32))
+            assertTrue(Jca.verifyP256(Jca.jcaPublicKey(sdk.getECPubKey().toByteArray()), msg, Hex.decode(both.signatureHex)))
+            assertTrue(both.hasP384)
+
+            bridge.authKeyFailure = null
+            val second = ceremony(bibo, bridge).run()
+            assertTrue(second.alreadyIssued)
+            assertEquals(first.authPubKeyHex, second.authPubKeyHex)
+            assertEquals(second.authPubKeyHex, bridge.authKeys[second.cardId])
+            // And once more: the bridge answers the repeat with success.
+            ceremony(bibo, bridge).run()
+            assertEquals(1, bridge.authKeys.size)
+        }
+    }
+
+    @Test
+    fun `the fake bridge refuses authentication key signatures that do not verify, as the real one does`() {
+        FakeBridge().use { bridge ->
+            val bibo = freshCard()
+            val record = ceremony(bibo, bridge).run()
+            val sdk = ImpalaSDK(bibo)
+            val key = sdk.getAuthKey()!!
+            val client = HttpBridgeClient(bridge.url)
+            val pubHex = Hex.encode(key.publicKey)
+            // The two signatures swapped, and a proof for another card id: neither registers.
+            for ((binding, proof) in listOf(key.proofSignature!! to key.bindingSignature!!, key.bindingSignature!! to key.bindingSignature!!)) {
+                val e = assertFailsWith<BridgeException> { client.registerAuthKey(bridge.holderToken, record.cardId, pubHex, Hex.encode(binding), Hex.encode(proof)) }
+                assertEquals("invalid_auth_key_binding", e.code)
+            }
+            // The signatures are over this card's id: the messages for another id do not match them.
+            val other = ByteArray(16) { 0x42 }
+            val accountBytes = UuidBytes.parse(account)
+            assertFalse(Jca.verifyP256(Jca.jcaPublicKey(sdk.getECPubKey().toByteArray()), AuthCardKey.bindingMessage(accountBytes, other, key.publicKey), key.bindingSignature!!))
+            assertFalse(Jca.verifyP384(Jca.jcaPublicKey384(key.publicKey), AuthCardKey.proofMessage(accountBytes, other, sdk.getECPubKey().toByteArray()), key.proofSignature!!))
+            // Without the holder's token: 401.
+            assertEquals(401, assertFailsWith<BridgeException> { client.registerAuthKey("nope", record.cardId, pubHex, "30", "30") }.status)
+        }
+    }
+
+    @Test
+    fun `a P-384 bridge issuer yields a card with a version-2 certificate that verifies under the issuer key with SHA-384`() {
+        FakeBridge(issuerAlg = "p384").use { bridge ->
+            val card = Recording(freshCard())
+            val record = ceremony(card, bridge).run()
+            val sdk = ImpalaSDK(card)
+            val p = sdk.getPersonalization()
+            assertTrue(p.personalized && p.pinProvisioned && p.p384Issuer)
+            assertEquals(97, p.issuerPubKey!!.size)
+            assertContentEquals(bridge.issuer.publicKey, p.issuerPubKey)
+            val pub = sdk.getECPubKey().toByteArray()
+            val accountBytes = UuidBytes.parse(account)
+            val v2 = TransferProtocol.certMessage(bridge.issuer.programId, accountBytes, TransferProtocol.CURRENCY_XLM, pub, TransferProtocol.CERT_VERSION_P384)
+            assertTrue(Jca.verifyP384(bridge.issuer.keys.public, v2, p.certificate!!))
+            // The record's certificate id is over the version-2 message, and it names the curve.
+            assertEquals(TransferProtocol.certId(bridge.issuer.programId, accountBytes, TransferProtocol.CURRENCY_XLM, pub, TransferProtocol.CERT_VERSION_P384).hex(), record.certIdHex)
+            assertTrue(record.lines().contains("issuer_alg=p384"))
+            // The same commands in the same order: only the sizes of parts B and C differ.
+            assertEquals(listOf("84 72 01", "84 72 02", "84 72 03"), card.sent.filter { it.startsWith("84 72") })
+            assertEquals(Hex.encode(sdk.getAuthKey()!!.publicKey), bridge.authKeys[record.cardId])
+        }
+        // A bridge from before GET /card-issuer had `alg`: the key's length says it.
+        FakeBridge(issuerAlg = "p384", reportAlg = false).use { bridge ->
+            val bibo = freshCard()
+            ceremony(bibo, bridge).run()
+            assertTrue(ImpalaSDK(bibo).getPersonalization().p384Issuer)
+        }
+    }
+
+    @Test
+    fun `a P-384 issuer is refused for a card without P-384, and an alg that contradicts the key before anything is certified`() {
+        // The card says no at PERSONALIZE part B (623D); the tool says why. Nothing is committed.
+        FakeBridge(issuerAlg = "p384").use { bridge ->
+            val bibo = freshCard(CardPlatform.JC305_NO_P384)
+            val e = assertFailsWith<CeremonyRefused> { ceremony(bibo, bridge).run() }
+            assertTrue(e.message!!.contains("no P-384") && e.message!!.contains("623D"), e.message)
+            assertFalse(ImpalaSDK(bibo).getPersonalization().personalized)
+        }
+        // GET /card-issuer says p256 for a 97-byte key (or the reverse): refused before POST /card.
+        for ((alg, lie) in listOf("p384" to "p256", "p256" to "p384")) {
+            FakeBridge(issuerAlg = alg).use { bridge ->
+                bridge.reportedAlgOverride = lie
+                val bibo = freshCard()
+                val e = assertFailsWith<CeremonyRefused> { ceremony(bibo, bridge).run() }
+                assertTrue(e.message!!.contains("does not match"), e.message)
+                assertTrue(bridge.cards.isEmpty() && bridge.certified.isEmpty())
+                assertFalse(ImpalaSDK(bibo).getPersonalization().personalized)
+            }
+        }
+    }
+
+    @Test
+    fun `test issuer alg p384 issues under a throwaway P-384 issuer and is usage without test issuer`() {
+        val out = ByteArrayOutputStream()
+        val err = ByteArrayOutputStream()
+        val card = freshCard()
+        val code = runCli(
+            arrayOf("--transport", "simulator", "--account", account, "--test-issuer", "--test-issuer-alg", "p384"),
+            cliEnv(null, out, err, transport = card)
+        )
+        assertEquals(EXIT_OK, code, err.toString())
+        assertTrue(out.toString().contains("issuer=TEST (not redeemable)"))
+        assertTrue(out.toString().contains("issuer_alg=p384"))
+        assertTrue(out.toString().lines().any { it.startsWith("auth_pubkey=04") && it.length == "auth_pubkey=".length + 194 }, out.toString())
+        val p = ImpalaSDK(card).getPersonalization()
+        assertTrue(p.personalized && p.p384Issuer)
+        // The default is P-256, and the option means nothing for a bridge issuer.
+        val out256 = ByteArrayOutputStream()
+        assertEquals(EXIT_OK, runCli(arrayOf("--transport", "simulator", "--account", account, "--test-issuer"), cliEnv(null, out256, err, transport = freshCard())))
+        assertTrue(out256.toString().contains("issuer_alg=p256"))
+        assertEquals(EXIT_USAGE, runCli(arrayOf("--transport", "simulator", "--account", account, "--test-issuer", "--test-issuer-alg", "p521"), cliEnv(null, out, err, transport = freshCard())))
+        FakeBridge().use { bridge ->
+            assertEquals(EXIT_USAGE, runCli(arrayOf("--transport", "simulator", "--account", account, "--bridge", bridge.url, "--test-issuer-alg", "p384"), cliEnv(bridge, out, err, transport = freshCard())))
         }
     }
 
@@ -126,11 +337,12 @@ class IssuanceCeremonyTest {
             val second = ceremony(bibo, bridge, notices).run()
             assertTrue(second.alreadyIssued)
             assertEquals(first.certIdHex, second.certIdHex)
-            // The one call of a re-run: the idempotent Stellar key registration (step 9).
+            // The two calls of a re-run: the idempotent registrations of the Stellar key
+            // (step 9) and of the P-384 authentication key (step 10).
             assertEquals(
-                listOf("PUT /card/stellar-key"),
+                listOf("PUT /card/stellar-key", "PUT /card/auth-key"),
                 bridge.requests.drop(before).map { "${it.method} ${it.path}" },
-                "a no-op re-run only repeats the Stellar key registration"
+                "a no-op re-run only repeats the two key registrations"
             )
             assertTrue(notices.any { it.contains("already personalized") })
 
@@ -215,8 +427,8 @@ class IssuanceCeremonyTest {
             // The provisioned PIN is the configured one, and the card signs now.
             sdk.verifyUserPin("2580")
             CardAuthFlow.sign(sdk, "11".repeat(32))
-            // Nothing is certified twice: the finishing run only registers the Stellar key.
-            assertEquals(listOf("PUT /card/stellar-key"), bridge.requests.drop(before).map { "${it.method} ${it.path}" })
+            // Nothing is certified twice: the finishing run only registers the card's two keys.
+            assertEquals(listOf("PUT /card/stellar-key", "PUT /card/auth-key"), bridge.requests.drop(before).map { "${it.method} ${it.path}" })
 
             // And the run after that is the ordinary no-op.
             assertTrue(ceremony(card, bridge).run().alreadyIssued)

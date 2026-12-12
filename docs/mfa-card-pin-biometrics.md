@@ -111,8 +111,11 @@ The challenge is:
 The Stellar key is untouched: it still signs only the proof message at
 personalization and challenges the card itself parsed.
 
-The bridge credits `pin` when the proof verifies under the card's registered
-P-256 key **and** the card is issuer-certified (`certified_at` set, issuer key
+The bridge credits `pin` when the proof verifies under the key the card signs
+in with — its registered P-256 key, or its P-384 authentication key once one
+is registered ([`pqc-p384.md`](pqc-p384.md) §4: `SIGN_AUTH_384` P1 `0x01`,
+the same message, SHA-384; the P-256 key is then no longer accepted) —
+**and** the card is issuer-certified (`certified_at` set, issuer key
 version not revoked): a PIN proof is a statement by the applet ("a provisioned
 user PIN was verified in this session"), and only the operator's certificate
 says that key lives in a genuine Impala applet. Certification also closes the
@@ -126,6 +129,11 @@ is never ignored.
 ## 4. Device key (the phone as a factor)
 
 ### 4.1 Key
+
+> A device key now has a **signature suite** chosen at enrollment: `p256`
+> (this section, unchanged), `p384`, or a hybrid of P-384 and ML-DSA
+> (`p384-mldsa44/65/87`). The other suites, their assertion layout (version
+> 2) and the policy variables are in [`pqc-p384.md`](pqc-p384.md) §2–3.
 
 A P-256 key generated in the phone's keystore (Android Keystore, StrongBox
 where the device has it), never exported. The demo app binds it to the
@@ -230,6 +238,8 @@ otherwise. Without `mfr`, factor changes work as before.
 | `MFA_MAX_AGE_SECS` | `43200` | how long a multi-factor verification lasts |
 | `MFA_CARD_PIN_TRUST` | `certified` | `certified` or `any` (§3.3) |
 | `MFA_DEVICE_BIOMETRIC` | `off` | `off` or `claimed` (§4.3) |
+| `MFA_DEVICE_KEY_ACCEPT_ALGS` | every suite | Suites a device-key assertion is accepted under ([`pqc-p384.md`](pqc-p384.md) §3.4) |
+| `MFA_DEVICE_KEY_ALGS` | the accepted suites | Suites a new device key may be enrolled with; a subset of the accepted suites |
 
 ## 7. Clients
 

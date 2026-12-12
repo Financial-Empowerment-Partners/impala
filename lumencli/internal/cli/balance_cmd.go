@@ -37,6 +37,12 @@ func (a *App) runBalance(opts netcfg.Options, args []string) int {
 	fmt.Fprintf(a.out, "Account: %s\n", address)
 	fmt.Fprintln(a.out, "Balances:")
 	for _, b := range acct.Balances {
+		// An issued asset is listed with its full issuer: two trustlines can
+		// share a code, and only the issuer tells USDC from a namesake.
+		if b.Type != "native" && b.Issuer != "" {
+			fmt.Fprintf(a.out, "  %-12s %s  (issuer %s)\n", assetLabel(b.Asset), b.Balance, b.Issuer)
+			continue
+		}
 		fmt.Fprintf(a.out, "  %-12s %s\n", assetLabel(b.Asset), b.Balance)
 	}
 	return 0

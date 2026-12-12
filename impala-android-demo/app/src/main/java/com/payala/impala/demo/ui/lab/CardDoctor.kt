@@ -5,6 +5,7 @@ import com.impala.sdk.apdu4j.ApduExchange
 import com.impala.sdk.apdu4j.ApduStats
 import com.impala.sdk.flows.CardError
 import com.impala.sdk.flows.UuidBytes
+import com.payala.impala.card.CardCertificates
 import com.payala.impala.card.CardInspection
 import com.payala.impala.demo.R
 
@@ -13,14 +14,14 @@ enum class CheckStatus { PASS, FAIL, WARN, SKIP, INFO }
 
 /** Every check the Doctor runs, in display order. */
 enum class CheckId {
-    READER, ISO14443_4, APPLET_SELECTED, APPLET_VERSION, PERSONALIZED, CERT_CARD_ISSUER, STELLAR_KEY,
+    READER, ISO14443_4, APPLET_SELECTED, APPLET_VERSION, PERSONALIZED, CERT_CARD_ISSUER, STELLAR_KEY, AUTH_KEY,
     ISSUER_MATCHES_BRIDGE, CERT_BRIDGE_KEY, SEP10_SERVER, BRIDGE_KNOWS_CARD, LOCAL_RECORD, ACCOUNT_MATCHES,
     SELECTED_CARD, FIELD_QUALITY;
 
     /** Checks that need an answer from the card's applet (skipped when no applet answered). */
     val needsApplet: Boolean
         get() = this in setOf(
-            APPLET_VERSION, PERSONALIZED, CERT_CARD_ISSUER, STELLAR_KEY, ISSUER_MATCHES_BRIDGE, CERT_BRIDGE_KEY,
+            APPLET_VERSION, PERSONALIZED, CERT_CARD_ISSUER, STELLAR_KEY, AUTH_KEY, ISSUER_MATCHES_BRIDGE, CERT_BRIDGE_KEY,
             SEP10_SERVER, BRIDGE_KNOWS_CARD, LOCAL_RECORD, ACCOUNT_MATCHES, SELECTED_CARD
         )
 }
@@ -56,7 +57,12 @@ sealed interface IssuerFacts {
     /** No usable answer ([reason] is a failure class such as `CONNECT` or `HTTP_500`). */
     class Unreachable(val reason: String) : IssuerFacts
 
-    class Known(val programIdHex: String?, val publicKeyHex: String?) : IssuerFacts
+    /**
+     * [publicKeyHex] is the issuer key as the bridge sent it: 130 hex
+     * characters for a P-256 key, 194 for a P-384 one. [alg] is the bridge's
+     * own word for the curve (`p256` / `p384`); null when it sent none.
+     */
+    class Known(val programIdHex: String?, val publicKeyHex: String?, val alg: String? = null) : IssuerFacts
 }
 
 /**
@@ -140,6 +146,16 @@ object CardDoctor {
     private const val MIN_MAJOR = 0
     private const val MIN_MINOR = 2
 
+    /** The first applet minor with a P-384 authentication key. */
+    private const val AUTH_KEY_MINOR = 5
+
+    /** `p256` → `P-256`, `p384` → `P-384`: a curve name for display. */
+    internal fun curveName(alg: String): String = when (alg) {
+        "p256" -> "P-256"
+        "p384" -> "P-384"
+        else -> alg
+    }
+
     fun run(input: DoctorInput): List<DoctorCheck> {
         val out = ArrayList<DoctorCheck>()
         out += reader(input)
@@ -161,6 +177,7 @@ object CardDoctor {
         out += cardCheck(CheckId.PERSONALIZED, R.string.lab_doc_title_personalized) { personalized(it) }
         out += cardCheck(CheckId.CERT_CARD_ISSUER, R.string.lab_doc_title_cert_card_issuer) { certCardIssuer(it) }
         out += cardCheck(CheckId.STELLAR_KEY, R.string.lab_doc_title_stellar_key) { stellarKey(it) }
+        out += cardCheck(CheckId.AUTH_KEY, R.string.lab_doc_title_auth_key) { authKey(it) }
         out += cardCheck(CheckId.ISSUER_MATCHES_BRIDGE, R.string.lab_doc_title_issuer) { issuerMatches(it, input.issuer) }
         out += cardCheck(CheckId.CERT_BRIDGE_KEY, R.string.lab_doc_title_cert_bridge) { certBridge(it, input.issuer) }
         out += cardCheck(CheckId.SEP10_SERVER, R.string.lab_doc_title_sep10_server) { sep10Server(it, input.sep10) }
@@ -266,7 +283,11 @@ object CardDoctor {
     private fun certCardIssuer(insp: CardInspection): DoctorCheck {
         val t = R.string.lab_doc_title_cert_card_issuer
         return when (insp.certVerifiedByCardIssuer) {
-            true -> check(CheckId.CERT_CARD_ISSUER, CheckStatus.PASS, t, R.string.lab_doc_cert_card_ok)
+            // The issuer key's curve decides the certificate: version 1 under P-256, version 2 under P-384.
+            true -> check(
+                CheckId.CERT_CARD_ISSUER, CheckStatus.PASS, t,
+                if (insp.issuerAlg == "p384") R.string.lab_doc_cert_card_ok_p384 else R.string.lab_doc_cert_card_ok
+            )
             false -> check(CheckId.CERT_CARD_ISSUER, CheckStatus.FAIL, t, R.string.lab_doc_cert_card_bad, remedy = R.string.lab_doc_cert_bad_fix)
             null -> skip(CheckId.CERT_CARD_ISSUER, t, R.string.lab_doc_no_certificate)
         }
@@ -290,6 +311,32 @@ object CardDoctor {
             binding == null || proof == null -> skip(id, t, R.string.lab_doc_stellar_unbound)
             binding && proof -> check(id, CheckStatus.PASS, t, R.string.lab_doc_stellar_ok, listOf(insp.stellarEngine ?: "?"))
             else -> check(id, CheckStatus.FAIL, t, R.string.lab_doc_stellar_bad, remedy = R.string.lab_doc_cert_bad_fix)
+        }
+    }
+
+    /**
+     * The card's P-384 authentication key (applet 0.5), the one a bridge that
+     * has it registered verifies the card's sign-ins under: present, and
+     * vouched for both ways (the card's P-256 key over it, and its own proof
+     * of possession, checked on this phone). A card without one is not
+     * broken: an older applet, or hardware without P-384, signs in with its
+     * P-256 key and says so.
+     */
+    private fun authKey(insp: CardInspection): DoctorCheck {
+        val t = R.string.lab_doc_title_auth_key
+        val id = CheckId.AUTH_KEY
+        if (insp.personalized == null) return skip(id, t, R.string.lab_doc_no_identity)
+        val major = insp.versionMajor ?: return skip(id, t, R.string.lab_doc_no_identity)
+        val minor = insp.versionMinor ?: return skip(id, t, R.string.lab_doc_no_identity)
+        val binding = insp.authBindingVerified
+        val proof = insp.authProofVerified
+        return when {
+            major == 0 && minor < AUTH_KEY_MINOR -> check(id, CheckStatus.INFO, t, R.string.lab_doc_auth_old_applet, listOf("$major.$minor"))
+            insp.steps.none { it.name == "GET_AUTH_KEY" && it.ok } -> skip(id, t, R.string.lab_doc_read_incomplete)
+            insp.authKeyFingerprint == null -> check(id, CheckStatus.INFO, t, R.string.lab_doc_auth_none)
+            binding == null || proof == null -> skip(id, t, R.string.lab_doc_auth_unbound)
+            binding && proof -> check(id, CheckStatus.PASS, t, R.string.lab_doc_auth_ok)
+            else -> check(id, CheckStatus.FAIL, t, R.string.lab_doc_auth_bad, remedy = R.string.lab_doc_cert_bad_fix)
         }
     }
 
@@ -346,9 +393,16 @@ object CardDoctor {
         bridgeSkip(CheckId.CERT_BRIDGE_KEY, t, issuer)?.let { return it }
         val key = (issuer as IssuerFacts.Known).publicKeyHex
         if (key.isNullOrBlank()) return skip(CheckId.CERT_BRIDGE_KEY, t, R.string.lab_doc_bridge_no_key)
+        // The bridge key's curve, from the key itself (130 hex = P-256, 194 = P-384), not from what the bridge calls it.
+        val bridgeAlg = CardCertificates.issuerAlg(key.trim().length / 2)
+        val cardAlg = insp.issuerAlg
         return when (insp.certificateVerifiesUnder(key)) {
             true -> check(CheckId.CERT_BRIDGE_KEY, CheckStatus.PASS, t, R.string.lab_doc_cert_bridge_ok)
-            false -> check(CheckId.CERT_BRIDGE_KEY, CheckStatus.FAIL, t, R.string.lab_doc_cert_bridge_bad, remedy = R.string.lab_doc_issuer_mismatch_fix)
+            // A card of a P-256 issuer under a P-384 bridge key (or the reverse) can never verify: say that, it is the cause.
+            false -> if (bridgeAlg != null && cardAlg != null && bridgeAlg != cardAlg) check(
+                CheckId.CERT_BRIDGE_KEY, CheckStatus.FAIL, t, R.string.lab_doc_cert_bridge_other_curve,
+                listOf(curveName(cardAlg), curveName(bridgeAlg)), R.string.lab_doc_issuer_mismatch_fix
+            ) else check(CheckId.CERT_BRIDGE_KEY, CheckStatus.FAIL, t, R.string.lab_doc_cert_bridge_bad, remedy = R.string.lab_doc_issuer_mismatch_fix)
             null -> skip(CheckId.CERT_BRIDGE_KEY, t, R.string.lab_doc_no_certificate)
         }
     }

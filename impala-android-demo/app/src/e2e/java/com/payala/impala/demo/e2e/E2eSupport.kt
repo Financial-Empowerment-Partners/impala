@@ -12,7 +12,9 @@ import com.impala.tools.issue.HttpBridgeClient
 import com.impala.tools.issue.IssuanceCeremony
 import com.impala.tools.issue.IssuanceConfig
 import com.impala.tools.issue.IssuanceRecord
+import com.payala.impala.card.ImpalaCardSession
 import com.payala.impala.demo.api.BridgeApiService
+import com.payala.impala.demo.card.CardAuthKeyRegistration
 import com.payala.impala.demo.model.AuthenticateRequest
 import com.payala.impala.demo.model.CreateAccountRequest
 import com.payala.impala.demo.model.TokenRequest
@@ -179,6 +181,14 @@ object E2e {
      * a bridge certificate when the bridge has an issuer and the run has an
      * operator (registration under [holderBearer]), else a local test issuer
      * (login-only) — registered with the bridge when [register].
+     *
+     * A registered card that holds a P-384 authentication key (applet 0.5 on
+     * hardware with P-384) leaves here with that key registered too
+     * (`PUT /card/auth-key`, docs/pqc-p384.md §4.4). The ceremony does that
+     * itself, but never fatally; the lane's tests depend on which key the
+     * bridge verifies the card under, so [confirmAuthKey] makes it certain:
+     * from here on the bridge counts this card's `signature_p384` and nothing
+     * else.
      */
     fun issue(bibo: SimulatorBibo, accountId: String, holderBearer: String, register: Boolean = true, userPin: String = "2468"): IssuanceRecord {
         val operator = operatorBearer
@@ -194,16 +204,54 @@ object E2e {
         var attempt = 0
         while (true) {
             try {
-                return IssuanceCeremony(
+                val record = IssuanceCeremony(
                     bibo,
                     IssuanceConfig(accountId, "XLM", 0, kmk, null, userPin.toCharArray(), "14117298".toCharArray()),
                     source,
                     notice = { println("issue: $it") }
                 ).run()
+                if (register) confirmAuthKey(bibo, holderBearer)
+                return record
             } catch (e: CeremonyRefused) {
                 if ((e.cause as? BridgeException)?.status != 429 || attempt++ >= 2) throw e
                 println("e2e: the bridge's key-custody budget (5 per 60 s per operator) is used up; waiting 61 s, then continuing the ceremony")
                 Thread.sleep(61_000)
+            }
+        }
+    }
+
+    /**
+     * Registers the authentication key of the registered card [bibo] through
+     * the app's own path ([CardAuthKeyRegistration]: the phone-side checks,
+     * then `PUT /card/auth-key` under [holderBearer]). A repeat for a key the
+     * bridge already has answers success, so this is a no-op after a ceremony
+     * that registered it. A card without the key is left as it is. Anything
+     * else fails the test here, where the cause is visible, instead of as a
+     * 401 later; the one exception is a 403 (the session may not change
+     * factors), which leaves the card on its P-256 key and is reported. The route is on the per-account card rate limit, not on the
+     * key-custody budget; a 429 is waited out.
+     *
+     * @return true when the bridge now verifies this card under its P-384 key
+     */
+    fun confirmAuthKey(bibo: SimulatorBibo, holderBearer: String): Boolean {
+        val identity = offMain { ImpalaCardSession.fromBibo(bibo, readOnly = true).identity }
+        var attempt = 0
+        while (true) {
+            val outcome = runBlocking { CardAuthKeyRegistration.register(api(holderBearer), identity, "E2e") }
+            when {
+                outcome is CardAuthKeyRegistration.Outcome.NoKey -> return false
+                outcome is CardAuthKeyRegistration.Outcome.Registered -> return true
+                outcome is CardAuthKeyRegistration.Outcome.Refused && outcome.status == 429 && attempt++ < 4 -> {
+                    println("e2e: PUT /card/auth-key is rate limited; waiting 15 s")
+                    Thread.sleep(15_000)
+                }
+                // A factor change the session may not make (an account under an MFA mandate needs a
+                // fresh multi-factor session): the card stays on its P-256 key, which still signs in.
+                outcome is CardAuthKeyRegistration.Outcome.Refused && outcome.status == 403 -> {
+                    println("e2e: card ${identity.wireCardId}: PUT /card/auth-key refused (${outcome.describe()}); the bridge goes by its P-256 key")
+                    return false
+                }
+                else -> throw AssertionError("card ${identity.wireCardId}: its P-384 authentication key was not registered: ${outcome.describe()}")
             }
         }
     }

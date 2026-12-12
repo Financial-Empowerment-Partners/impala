@@ -37,6 +37,8 @@ Issuance:
   --bridge URL           bridge base URL (required unless --test-issuer)
   --test-issuer          use a throwaway local issuer: login-only cards, NOT redeemable;
                          refused when the bridge reports pubnet
+  --test-issuer-alg ALG  curve of the --test-issuer key: p256 (default) or p384
+                         (applet 0.5+ on a card with P-384)
   --cap FILE             CAP file whose sha256 goes into the record
 
 Secrets come from the environment or no-echo prompts, never from arguments:
@@ -71,6 +73,8 @@ internal class Options(args: Array<String>) {
     var initialCounter = 0
     var bridge: String? = null
     var testIssuer = false
+    var testIssuerAlg = "p256"
+    var testIssuerAlgGiven = false
     var cap: String? = null
     var terminate = false
     var yesTerminate: String? = null
@@ -90,6 +94,10 @@ internal class Options(args: Array<String>) {
                 "--initial-counter" -> initialCounter = value(a).toIntOrNull()?.takeIf { it >= 0 } ?: throw UsageException("--initial-counter must be a non-negative integer")
                 "--bridge" -> bridge = value(a)
                 "--test-issuer" -> testIssuer = true
+                "--test-issuer-alg" -> {
+                    testIssuerAlg = value(a).takeIf { it == "p256" || it == "p384" } ?: throw UsageException("--test-issuer-alg must be p256 or p384")
+                    testIssuerAlgGiven = true
+                }
                 "--cap" -> cap = value(a)
                 "--terminate" -> terminate = true
                 "--yes-terminate" -> yesTerminate = value(a)
@@ -173,6 +181,7 @@ private fun pin(cli: CliEnv, envName: String, prompt: String, digits: Int): Char
 
 private fun issue(opts: Options, cli: CliEnv): Int {
     val account = opts.account ?: throw UsageException("--account is required")
+    if (opts.testIssuerAlgGiven && !opts.testIssuer) throw UsageException("--test-issuer-alg needs --test-issuer (a bridge issuer's curve is the bridge's)")
     if (!opts.testIssuer && opts.bridge == null) throw UsageException("--bridge is required (or --test-issuer for login-only test cards)")
     val kmk = secretHex(cli, "IMPALA_ISSUE_KMK", 16, required = true)!!
     val transportKeys = secretHex(cli, "IMPALA_SCP03_TRANSPORT_KEYS", 48, required = false)
@@ -189,7 +198,8 @@ private fun issue(opts: Options, cli: CliEnv): Int {
             throw CeremonyRefused("--test-issuer is refused against a pubnet bridge")
         }
         cli.err.println("*** TEST ISSUER — the card will NOT be redeemable on any bridge; reflash before transfer use ***")
-        CertificateSource.Test(TestIssuer(), bridge?.let { b -> cli.env["IMPALA_HOLDER_TOKEN"]?.let { b to it } })
+        val issuer = if (opts.testIssuerAlg == "p384") TestIssuer.p384() else TestIssuer()
+        CertificateSource.Test(issuer, bridge?.let { b -> cli.env["IMPALA_HOLDER_TOKEN"]?.let { b to it } })
     } else {
         val holder = cli.env["IMPALA_HOLDER_TOKEN"]?.takeIf { it.isNotBlank() } ?: throw UsageException("IMPALA_HOLDER_TOKEN is not set")
         val operator = cli.env["IMPALA_OPERATOR_TOKEN"]?.takeIf { it.isNotBlank() } ?: throw UsageException("IMPALA_OPERATOR_TOKEN is not set")

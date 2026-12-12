@@ -245,6 +245,9 @@ class ExceptionMappingTest {
     fun `Stellar key missing 0x623C maps to ImpalaCryptoException`() = assertMapping(0x623C, ImpalaCryptoException::class)
 
     @Test
+    fun `authentication key missing 0x623D maps to ImpalaCryptoException`() = assertMapping(0x623D, ImpalaCryptoException::class)
+
+    @Test
     fun `every SEP-10 refusal 0x6240 to 0x6245 maps to ImpalaChallengeException`() {
         for (sw in 0x6240..0x6245) assertMapping(sw, ImpalaChallengeException::class)
         // the words next to the range are not refusals of a challenge

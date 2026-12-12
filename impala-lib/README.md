@@ -81,8 +81,8 @@ CardSignIn(sep10Client, legacyChallenge).signIn(session)
   │    → SIGN_SEP10 on the card → Sep10Client.submit
   │    → CardSignInResult.Sep10(identity, stellarAddress, tokenJson)
   └─ any other card, or one of the three fallback cases
-       legacyChallenge.fetch(cardId) → SIGN_AUTH
-       → CardSignInResult.Legacy(identity, signatureHex, fallback)   exchange at POST /auth/card
+       legacyChallenge.fetch(cardId) → SIGN_AUTH, then SIGN_AUTH_384 on a card with a P-384 key
+       → CardSignInResult.Legacy(identity, signatureHex, fallback, …, signatureP384Hex)   exchange at POST /auth/card
 ```
 
 The fallback has exactly three cases (`Sep10Fallback`, decided by
@@ -100,6 +100,39 @@ downgrade. The card signs only what its own parser accepts as a SEP-10
 challenge for its key, so a hostile server cannot use this path to obtain any
 other signature. The contract is
 [`docs/sep10-card-keys.md`](../docs/sep10-card-keys.md).
+
+**Both signatures, one counts** ([`docs/pqc-p384.md`](../docs/pqc-p384.md)
+§4.4). An applet 0.5 card on hardware with P-384 holds a second EC key, the
+P-384 *authentication key*, and reports it in `GET_USER_VERIFICATION` (policy
+bit `0x08`), which `signIn` reads anyway. Such a card signs the legacy
+challenge twice, `SIGN_AUTH` then `SIGN_AUTH_384`, and likewise every PIN
+proof, on either mechanism:
+
+| Value | Where it is | Bridge field |
+|---|---|---|
+| P-256 signature | `Legacy.signatureHex` (where it always was) | `signature` |
+| P-384 signature | `Legacy.signatureP384Hex` (null for a card without the key) | `signature_p384` |
+| P-256 PIN proof | `Legacy.pinProofHex` / `Sep10PostExtras.pinProofHex` | `pin_proof` |
+| P-384 PIN proof | `Legacy.pinProofP384Hex` / `Sep10PostExtras.pinProofP384Hex` | `pin_proof_p384` |
+
+Send every value that is present. The bridge decides from its own card row
+which one counts: the P-384 one, and no other, for a card whose
+authentication key it has registered; the P-256 one for any other card. A
+client cannot know which state its card is in, so a caller that posts
+`signatureHex` alone locks out a card whose key is registered. A card without
+the key yields nulls, the fields are left out, and the request is byte for
+byte what it was. This is inside the legacy mechanism and is not a fourth
+fallback case: `SIGN_AUTH_384` answering `623D` means the card has no such key
+(the P-256 signature then stands alone), and any other refusal fails the
+sign-in. `CardAuthenticator.signChallenge` remains the P-256 signature alone;
+`signChallengeBoth` / `signPinProofBoth` are the rule above.
+
+The key reaches the bridge once, with `PUT /card/auth-key`, after the card is
+registered: read it with the card's identity (`session.identity.authKey`, or
+`CardAuthenticator.authKey(session)`), check its two cross-signatures with
+`CardAuthKeys` (the card's P-256 key over `AKEY_A`, ECDSA/SHA-256; the P-384
+key over `AKEY_B`, ECDSA/SHA-384), and send the 194-hex key and the two
+trimmed DER signatures. The bridge verifies the same two.
 
 `com.payala.impala.stellar` holds the client side: `Sep10Client`
 (`prepare` / `submit`, a one-minute `stellar.toml` cache, one refetch when the
@@ -148,17 +181,21 @@ ACTION_LOCATION_UPDATE broadcast
 |-------|---------|
 | `card.ImpalaCardSession` | One connected card: `sdk`, lazily read `identity` (`CardIdentity`), idempotent `close()`, plus `transport` (`CardTransportFacts`, null for `fromBibo`), `aidHex` (the AID SELECTed; null = default selection) and `isReadOnly`. `open(tag, timeoutMs, aidHex, trace, readOnly)` and `fromBibo(bibo, aidHex, trace, readOnly)` are `@JvmOverloads`. Refuses to open on the main thread. |
 | `card.CardReaderController` | Reader mode (NFC-A/B, NDEF check skipped, 1 s presence check); `onTap` on the binder thread with the session open, `onResult` on the main thread. `trace: ApduExchangeHook?` (before `sessionFactory`, so positional Kotlin callers are unaffected) reaches the default factory. `debugInjectTapOrClose(session)` (emulator lane) returns false and closes the session when reader mode is off, instead of throwing like `debugInjectTap` |
-| `card.CardInspector` | `inspect(session)`: a structured read for diagnostics — GET_VERSION, GET_PERSONALIZATION, GET_USER_DATA, GET_EC_PUB_KEY, IS_CARD_ALIVE, GET_RECEIVE_STATE, GET_LAST_TRANSFER, GET_BALANCE, then GET_STELLAR_KEY for a card that advertises a Stellar key, each recorded as an `InspectionStep`, so a blank or terminated card gives a partial result. Requires `session.isReadOnly` and a background thread (`IllegalStateException` otherwise); never throws for card refusals; stops after a tag loss, or when GET_VERSION fails (the answering applet is not Impala's, so later INS bytes would mean something else). Returns a `CardInspection` |
-| `card.CardInspection` | Not a `data` class; `toString()` is redacted. Version line (`0.2 · r17 · g1a2b3c4d`), state and flags, program id, currency, key fingerprints, certificate length, `cert_id`, `certVerifiedByCardIssuer` (local ECDSA), receive counter and digest, the exchanges, `stellarAddress` / `stellarEngine` / `stellarBindingVerified` / `stellarProofVerified` for a card with a Stellar key, and `holderName` / `balanceMinor` / `lastTransfer` as `Masked`. Raw public key and certificate stay private behind `certificateVerifiesUnder(issuerPublicKeyHex)` |
+| `card.CardInspector` | `inspect(session)`: a structured read for diagnostics — GET_VERSION, GET_PERSONALIZATION, GET_USER_DATA, GET_EC_PUB_KEY, IS_CARD_ALIVE, GET_RECEIVE_STATE, GET_LAST_TRANSFER, GET_BALANCE, then GET_STELLAR_KEY for a card that advertises a Stellar key and GET_AUTH_KEY on applet 0.5 or later (two exchanges, the key and the proof slot; a card without a P-384 key answers `623D`, which is a result and not a failed step), each recorded as an `InspectionStep`, so a blank or terminated card gives a partial result. Requires `session.isReadOnly` and a background thread (`IllegalStateException` otherwise); never throws for card refusals; stops after a tag loss, or when GET_VERSION fails (the answering applet is not Impala's, so later INS bytes would mean something else). Returns a `CardInspection` |
+| `card.CardInspection` | Not a `data` class; `toString()` is redacted. Version line (`0.2 · r17 · g1a2b3c4d`), state and flags, program id, currency, key fingerprints, `issuerAlg` (`p256` or `p384`: GET_PERSONALIZATION is read in the wide layout, the one that can show a P-384 issuer), certificate length, `cert_id` (SHA-256 of the certificate message, version 2 under a P-384 issuer), `certVerifiedByCardIssuer` (local ECDSA), receive counter and digest, the exchanges, `stellarAddress` / `stellarEngine` / `stellarBindingVerified` / `stellarProofVerified` for a card with a Stellar key, `authKeyFingerprint` / `authBindingVerified` / `authProofVerified` for a card with a P-384 authentication key, and `holderName` / `balanceMinor` / `lastTransfer` as `Masked`. Raw public keys and the certificate stay private behind `certificateVerifiesUnder(issuerPublicKeyHex)`, which takes the bridge's issuer key as 130 hex characters (P-256) or 194 (P-384) |
 | `card.Masked<T>` | Wraps a personal value: `toString()` is `••••`, `reveal()` returns it. The caller decides when revealing is allowed |
 | `card.CardTransportFacts` | The only place tag-layer facts are read (UID, tech list, ISO 14443-4, max transceive length, extended length, timeout, historical bytes / higher-layer response, ATQA, SAK, NFC-B data). Never throws: an unreadable fact is null, 0 or false |
-| `card.CardCertificates` | `verify(issuerPub65, programId, accountId, currency, cardPub65, certDer)` — the card certificate under an issuer key, with `java.security` (API 24+); malformed input is false, nothing is logged. `fingerprint(pub65)` — first 10 bytes of SHA-256 as `ab:cd:…` |
-| `card.CardStepLabels` | `labelFor(exchange)`: a string id for a tap-progress label from the trace (`card_step_reading` for SELECT and every read command, `card_step_signing_login` for SIGN_AUTH and SIGN_SEP10, `card_step_signing_transfer` for SIGN_TRANSFER_V2, `card_step_applying_credit` for VERIFY_TRANSFER_V2); null otherwise (there is no VERIFY_PIN label: no flow sends it) |
+| `card.CardCertificates` | `verify(issuerPub, programId, accountId, currency, cardPub65, certDer)` — the card certificate under an issuer key, with `java.security` (API 24+). The issuer key's length decides everything: 65 bytes is a P-256 issuer (certificate version `0x01`, ECDSA/SHA-256, DER up to 72 bytes), 97 bytes a P-384 issuer (version `0x02`, ECDSA/SHA-384, DER up to 104 bytes); the certified key is the card's P-256 key under both, and a version-1 certificate never verifies under a P-384 key. Malformed input is false, nothing is logged. `certId`, `issuerAlg(length)`, and `fingerprint(pub)` — first 10 bytes of SHA-256 as `ab:cd:…`, for a key of either curve |
+| `card.CardStepLabels` | `labelFor(exchange)`: a string id for a tap-progress label from the trace (`card_step_reading` for SELECT and every read command, `card_step_signing_login` for SIGN_AUTH and SIGN_AUTH_384, `card_step_signing_sep10` for SIGN_SEP10, `card_step_signing_transfer` for SIGN_TRANSFER_V2, `card_step_applying_credit` for VERIFY_TRANSFER_V2); null otherwise (there is no VERIFY_PIN label: no flow sends it) |
 | `card.CardAppletAid` | `forApp(context)`: the AID from the app's `com.payala.impala.CARD_APPLET_AID` meta-data (see "Consumer manifest") |
 | `card.ImpalaLibLog` / `LibLogSink` | The library's log calls go to `android.util.Log` **and** to an optional `@Volatile` `sink` the app installs (the demo routes them into its Activity Log); a throwing sink is ignored. `LogHygieneTest` keeps secrets and personal values out of every call |
-| `card.CardAuthenticator` | The card-facing steps of both sign-in mechanisms: `signChallenge(session, challengeHex)` for `POST /auth/card`; `mechanism(session)` (`CardAuthMechanism.SEP10` for a card with a Stellar key, else `LEGACY`); `stellarKey(session)` (`GET_STELLAR_KEY`, read-only, null for a card without one); `signSep10(session, cardKey, challenge)` (the signed envelope, verified under the card's key before it is returned) |
+| `card.CardAuthenticator` | The card-facing steps of both sign-in mechanisms: `signChallengeBoth(session, challengeHex[, userVerification])` for `POST /auth/card` (the P-256 signature and, from a card with a P-384 authentication key, the P-384 one: `CardSignatures`), `signChallenge` (the P-256 signature alone), `signPinProof` / `signPinProofBoth`, `authKey(session)` (the P-384 key and its cross-signatures, or null); `mechanism(session)` (`CardAuthMechanism.SEP10` for a card with a Stellar key, else `LEGACY`); `stellarKey(session)` (`GET_STELLAR_KEY`, read-only, null for a card without one); `signSep10(session, cardKey, challenge)` (the signed envelope, verified under the card's key before it is returned) |
 | `card.CardSignIn` / `CardSignInResult` / `Sep10Fallback` | One card sign-in for every card and server: SEP-10 when the card and the server both have it, the legacy challenge otherwise, in the same tap. See "Card sign-in" above |
 | `card.CardStellarKeys` | `bindingVerifies` / `proofVerifies`: the two cross-signatures that tie a card's Stellar key to its P-256 key, account and card id, checked locally (malformed input is false, nothing is logged) |
+| `card.CardAuthKeys` | The same for a card's P-384 authentication key (applet 0.5): `bindingVerifies` (the card's P-256 key over `AKEY_A`, ECDSA/SHA-256), `proofVerifies` (the P-384 key over `AKEY_B`, ECDSA/SHA-384), `verifies` (both: what the bridge requires at `PUT /card/auth-key`), and `signInSignatureVerifies` for a `SIGN_AUTH_384` signature or PIN proof |
+| `card.SignatureSuite` | The signature-suite table of `docs/pqc-p384.md` §2 (the bridge's `sigsuite.rs`): `p256` `0x01`, `p384` `0x02`, and the hybrid `p384-mldsa44/65/87` (`0x44`, `0x65`, `0x87`) by id, wire name and key length. `fromName`, `fromId`, `ofListedKey(alg)` (an absent `alg` is `p256`). The hybrids are there so an app can show a key it did not create: this library makes `p256` and `p384` keys only (`androidKeystore`), because the Android Keystore has no ML-DSA |
+| `card.DeviceKeyProtocol` | The device-key assertion message. `message(purpose, accountId, challenge)` is the `p256` layout, 78 bytes, unchanged; `message(suite, purpose, accountId, challenge)` is that for `p256` and the 95-byte version 2 for every other suite: `"IMPALA-DKEY:" ‖ 0x02 ‖ suite id ‖ purpose ‖ SHA-384(account id) ‖ challenge`. Pinned against the bridge's vectors in `DeviceKeyProtocolTest` |
+| `card.DeviceKeys` | The phone's device key in the Android Keystore, never exported: `generate(alias, requireBiometric, suite)` (`p256`: `secp256r1`, a 65-byte point; `p384`: `secp384r1`, a 97-byte point), `sign(alias, message, suite)` (`SHA256withECDSA` / `SHA384withECDSA`; refuses a suite that is not the key's), `assertion(alias, suite, purpose, accountId, challenge)` (message and algorithm in one call), `suite(alias)`, `publicKey`, `exists`, `delete`. The two-argument `generate` / `sign` are `p256`, as before. The caller keeps the suite with the alias. StrongBox implements P-256 only (this class does not ask for StrongBox) |
 | `stellar.Sep10Client` / `Sep10Transport` / `HttpSep10Transport` / `StellarToml` / `Ed25519` | The SEP-10 client: `stellar.toml`, challenge, client checks (`com.impala.sdk.stellar.Sep10Challenge.verify`), submit; Ed25519 verification for API 24+ |
 | `card.CardTransfers` | `redeem` (zeroes the PIN `CharArray`), `recoverLastSigned`, `previousSendSequence`, `applyCredit` |
 | `card.CardErrorMessages` | String resource / message for each `CardError` (`card_error_*`, overridable by the app), including `card_error_applet_not_found`, `card_error_read_only_refused` and `card_error_challenge_refused`; `message(context, error, includeStatusWord)` appends `(SW xxxx)` only when asked (the demo asks in debug builds) |

@@ -1,15 +1,14 @@
 package cli
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +16,7 @@ import (
 
 	"impalactl/internal/config"
 	"impalactl/internal/devicekey"
+	"impalactl/internal/sigsuite"
 )
 
 // mfaToken builds an unsigned JWT carrying the assurance claims.
@@ -36,7 +36,9 @@ func mfaToken(t *testing.T, sub, role string, amr []string, mfr bool, expiresIn 
 
 // mfaBridge is a stub bridge for the MFA routes that verifies what it is
 // sent the way the bridge does: the TOTP code, and the device-key assertion
-// rebuilt from the token's account, the purpose and the challenge it issued.
+// rebuilt from the token's account, the purpose and the challenge it issued,
+// under the suite the key was enrolled with (internal/sigsuite, the same
+// table the bridge verifies by).
 type mfaBridge struct {
 	t       *testing.T
 	account string
@@ -45,7 +47,13 @@ type mfaBridge struct {
 
 	mu         sync.Mutex
 	challenges map[string]bool
-	devices    map[string]string // key id -> public key hex
+	devices    map[string]stubDevice // by key id
+	// enrollAlgs are the suite names a new key may be enrolled with (the
+	// bridge's MFA_DEVICE_KEY_ALGS); nil allows every suite.
+	enrollAlgs []string
+	// preSuites makes the stub a bridge from before suites existed: it
+	// ignores `alg`, takes only a 65-byte P-256 key and lists no `alg`.
+	preSuites  bool
 	totpOn     bool
 	stepUps    int
 	lastBody   map[string]any
@@ -57,9 +65,16 @@ type mfaBridge struct {
 	protected403 string
 }
 
+// stubDevice is an enrolled key: its suite and public key, as the bridge
+// stores them.
+type stubDevice struct {
+	suite sigsuite.Suite
+	pub   string
+}
+
 func newMFABridge(t *testing.T) *mfaBridge {
 	return &mfaBridge{t: t, account: "alice", totp: "123456",
-		challenges: map[string]bool{}, devices: map[string]string{}}
+		challenges: map[string]bool{}, devices: map[string]stubDevice{}}
 }
 
 func (b *mfaBridge) readJSON(r *http.Request) map[string]any {
@@ -68,24 +83,25 @@ func (b *mfaBridge) readJSON(r *http.Request) map[string]any {
 	return m
 }
 
-func (b *mfaBridge) verifyDevice(pubHex string, purpose byte, challengeHex, sigHex string) bool {
+func (b *mfaBridge) verifyDevice(suite sigsuite.Suite, pubHex string, purpose byte, challengeHex, sigHex string) bool {
 	if !b.challenges[challengeHex] {
 		return false
 	}
 	delete(b.challenges, challengeHex)
-	pubBytes, _ := hex.DecodeString(pubHex)
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), pubBytes)
+	pub, err := hex.DecodeString(pubHex)
 	if err != nil {
 		return false
 	}
 	ch, _ := hex.DecodeString(challengeHex)
-	msg, err := devicekey.Message(purpose, b.account, ch)
+	msg, err := devicekey.Message(suite, purpose, b.account, ch)
 	if err != nil {
 		return false
 	}
-	sig, _ := hex.DecodeString(sigHex)
-	d := sha256.Sum256(msg)
-	return ecdsa.VerifyASN1(pub, d[:], sig)
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+	return suite.Verify(pub, msg, sig)
 }
 
 func (b *mfaBridge) handler() http.Handler {
@@ -129,7 +145,8 @@ func (b *mfaBridge) handler() http.Handler {
 			key, _ := body["key_id"].(string)
 			ch, _ := body["challenge"].(string)
 			sig, _ := body["device_signature"].(string)
-			ok = b.devices[key] != "" && b.verifyDevice(b.devices[key], devicekey.PurposeStepUp, ch, sig)
+			dev, known := b.devices[key]
+			ok = known && b.verifyDevice(dev.suite, dev.pub, devicekey.PurposeStepUp, ch, sig)
 			amr = []string{"dev", "mfa", "pwd"}
 		}
 		if !ok {
@@ -164,9 +181,13 @@ func (b *mfaBridge) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /mfa/device-keys", func(w http.ResponseWriter, r *http.Request) {
 		var out []map[string]any
-		for id := range b.devices {
-			out = append(out, map[string]any{"key_id": id, "label": "x", "platform": "impalactl",
-				"user_verification": "none", "created_at_unix": 1800000000})
+		for id, dev := range b.devices {
+			row := map[string]any{"key_id": id, "label": "x", "platform": "impalactl",
+				"user_verification": "none", "created_at_unix": 1800000000}
+			if !b.preSuites {
+				row["alg"] = dev.suite.Name()
+			}
+			out = append(out, row)
 		}
 		json.NewEncoder(w).Encode(out)
 	})
@@ -182,17 +203,35 @@ func (b *mfaBridge) handler() http.Handler {
 		pub, _ := body["public_key"].(string)
 		ch, _ := body["challenge"].(string)
 		sig, _ := body["signature"].(string)
-		if !b.verifyDevice(pub, devicekey.PurposeEnroll, ch, sig) {
+		// The suite: an absent `alg` is p256; a name that is not a suite and
+		// a suite this bridge does not enroll are two different refusals.
+		suite := sigsuite.P256
+		if name, present := body["alg"]; present && !b.preSuites {
+			var err error
+			if suite, err = sigsuite.FromName(fmt.Sprint(name)); err != nil {
+				writeErr(w, 400, "device_key_alg_unknown", "alg is not a signature suite this bridge knows")
+				return
+			}
+		}
+		if b.enrollAlgs != nil && !slices.Contains(b.enrollAlgs, suite.Name()) {
+			writeErr(w, 400, "device_key_alg_not_allowed", "this bridge does not enroll device keys of that suite")
+			return
+		}
+		if raw, err := hex.DecodeString(pub); err != nil || !suite.PublicKeyIsWellFormed(raw) {
+			writeErr(w, 400, "bad_request", "public_key is not a key of its suite")
+			return
+		}
+		if !b.verifyDevice(suite, pub, devicekey.PurposeEnroll, ch, sig) {
 			writeErr(w, 401, "unauthorized", "Authentication required")
 			return
 		}
 		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", len(b.devices)+1)
-		b.devices[id] = pub
+		b.devices[id] = stubDevice{suite: suite, pub: pub}
 		fmt.Fprintf(w, `{"success":true,"key_id":%q}`, id)
 	})
 	mux.HandleFunc("DELETE /mfa/device-keys/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		if b.devices[id] == "" {
+		if _, known := b.devices[id]; !known {
 			writeErr(w, 404, "not_found", "Device key not found")
 			return
 		}
@@ -598,5 +637,401 @@ func TestAdminShowRendersTheSummary(t *testing.T) {
 		if !strings.Contains(h.stdout(), want) {
 			t.Errorf("missing %q in %q", want, h.stdout())
 		}
+	}
+}
+
+// ── device key suites (docs/pqc-p384.md §3) ────────────────────────────
+
+// enrolledDevice returns the one key the stub bridge holds.
+func (b *mfaBridge) enrolledDevice(t *testing.T) (string, stubDevice) {
+	t.Helper()
+	if len(b.devices) != 1 {
+		t.Fatalf("the bridge holds %d device keys, want 1", len(b.devices))
+	}
+	for id, dev := range b.devices {
+		return id, dev
+	}
+	panic("unreachable")
+}
+
+// Enrollment with each kind of suite: what is sent (`alg`, and nothing for
+// p256), what the bridge verifies, what is kept on disk, and a step-up with
+// the stored key.
+func TestDeviceEnrollWithEachSuite(t *testing.T) {
+	for _, c := range []struct {
+		args      []string // after `mfa device enroll`
+		suite     sigsuite.Suite
+		wireAlg   any // the `alg` member of the request body; nil when absent
+		pubHexLen int
+		seed      bool
+	}{
+		{[]string{"--alg", "p256"}, sigsuite.P256, nil, 130, false},
+		{[]string{"--alg", "p384"}, sigsuite.P384, "p384", 194, false},
+		{[]string{"--alg", "p384-mldsa65"}, sigsuite.P384MLDSA65, "p384-mldsa65", 2 * (97 + 1952), true},
+		{[]string{"--alg", "p384-mldsa44"}, sigsuite.P384MLDSA44, "p384-mldsa44", 2 * (97 + 1312), true},
+		{[]string{"--alg", "p384-mldsa87"}, sigsuite.P384MLDSA87, "p384-mldsa87", 2 * (97 + 2592), true},
+		// No --alg: the default is the hybrid suite.
+		{nil, sigsuite.P384MLDSA65, "p384-mldsa65", 2 * (97 + 1952), true},
+	} {
+		t.Run(strings.Join(append([]string{"enroll"}, c.args...), " "), func(t *testing.T) {
+			b := newMFABridge(t)
+			h := newHarness(t, "", b.handler())
+			b.seed(t, h)
+
+			if code := h.run(append([]string{"mfa", "device", "enroll"}, c.args...)...); code != 0 {
+				t.Fatalf("enroll exit = %d: %s", code, h.stderr())
+			}
+			alg, sent := b.enrollBody["alg"]
+			if (c.wireAlg == nil) == sent || (sent && alg != c.wireAlg) {
+				t.Errorf("request alg = %v (sent %v), want %v", alg, sent, c.wireAlg)
+			}
+			pub, _ := b.enrollBody["public_key"].(string)
+			if len(pub) != c.pubHexLen || pub != strings.ToLower(pub) {
+				t.Errorf("public key is %d hex characters, want %d lowercase", len(pub), c.pubHexLen)
+			}
+			id, dev := b.enrolledDevice(t)
+			if dev.suite != c.suite {
+				t.Errorf("the bridge enrolled a %s key, want %s", dev.suite, c.suite)
+			}
+			if !strings.Contains(h.stdout(), c.suite.Name()) {
+				t.Errorf("stdout does not name the suite: %q", h.stdout())
+			}
+
+			// On disk: the suite by name, the seed exactly for a hybrid key,
+			// 0600, and nothing secret printed.
+			path := h.store(t).DeviceKeyPath(h.srv.URL, "alice")
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("key file: %v, %v", info, err)
+			}
+			key, err := h.store(t).LoadDeviceKey(h.srv.URL, "alice")
+			if err != nil || key == nil {
+				t.Fatalf("stored key = %+v, %v", key, err)
+			}
+			if key.Alg != c.suite.Name() || key.KeyID != id || key.PublicKey != pub || (key.MLDSASeed != "") != c.seed {
+				t.Errorf("stored key: alg %q, id %q, seed present %v", key.Alg, key.KeyID, key.MLDSASeed != "")
+			}
+			printed := h.stdout() + h.stderr()
+			if strings.Contains(printed, key.PrivateKey) || (c.seed && strings.Contains(printed, key.MLDSASeed)) {
+				t.Error("private key material was printed")
+			}
+
+			// Step-up signs under the stored key's suite; the stub verifies
+			// it under the suite it enrolled.
+			h.out.Reset()
+			h.err.Reset()
+			if code := h.run("mfa", "step-up", "--device"); code != 0 {
+				t.Fatalf("step-up exit = %d: %s", code, h.stderr())
+			}
+			if b.lastBody["key_id"] != id || b.stepUps != 1 {
+				t.Errorf("step-up body = %v", b.lastBody["key_id"])
+			}
+			sigHex, _ := b.lastBody["device_signature"].(string)
+			if len(sigHex) > 2*c.suite.SignatureMaxLen() || sigHex != strings.ToLower(sigHex) {
+				t.Errorf("step-up signature is %d hex characters", len(sigHex))
+			}
+
+			// The list shows the suite.
+			h.out.Reset()
+			if code := h.run("mfa", "device", "list"); code != 0 {
+				t.Fatalf("list exit = %d: %s", code, h.stderr())
+			}
+			if !strings.Contains(h.stdout(), "ALG") || !strings.Contains(h.stdout(), c.suite.Name()) {
+				t.Errorf("list = %q", h.stdout())
+			}
+		})
+	}
+}
+
+// The hybrid step-up signature really is a composite: both halves are
+// present, and a bridge that took the stored key for another suite refuses.
+func TestStepUpWithAHybridKeySendsACompositeSignature(t *testing.T) {
+	b := newMFABridge(t)
+	h := newHarness(t, "", b.handler())
+	b.seed(t, h)
+	if code := h.run("mfa", "device", "enroll", "--alg", "p384-mldsa65"); code != 0 {
+		t.Fatalf("enroll exit = %d: %s", code, h.stderr())
+	}
+	if code := h.run("mfa", "step-up", "--device"); code != 0 {
+		t.Fatalf("step-up exit = %d: %s", code, h.stderr())
+	}
+	sig, err := hex.DecodeString(b.lastBody["device_signature"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, pq, err := sigsuite.P384MLDSA65.SplitComposite(sig)
+	if err != nil {
+		t.Fatalf("step-up signature is not a p384-mldsa65 composite: %v", err)
+	}
+	if len(pq) != 3309 || len(der) < 8 || len(der) > 104 || der[0] != 0x30 {
+		t.Errorf("ECDSA half %d bytes, ML-DSA half %d bytes", len(der), len(pq))
+	}
+	creds, _ := h.store(t).Load()
+	if creds == nil || creds.RefreshToken != "refresh-stepped-1" {
+		t.Errorf("stored pair not replaced: %+v", creds)
+	}
+
+	// The bridge verifies under the suite stored with the key id, never one
+	// the client names: recorded as p384, the same key proves nothing.
+	id, dev := b.enrolledDevice(t)
+	b.devices[id] = stubDevice{suite: sigsuite.P384, pub: dev.pub[:194]}
+	h.err.Reset()
+	if code := h.run("mfa", "step-up", "--device"); code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(h.stderr(), "step-up refused") {
+		t.Errorf("stderr = %q", h.stderr())
+	}
+}
+
+// A bridge that refuses the suite: a clear error naming it, exit 1, and no
+// key left on disk.
+func TestDeviceEnrollRefusedSuite(t *testing.T) {
+	t.Run("not allowed", func(t *testing.T) {
+		b := newMFABridge(t)
+		b.enrollAlgs = []string{"p256", "p384"}
+		h := newHarness(t, "", b.handler())
+		b.seed(t, h)
+		if code := h.run("mfa", "device", "enroll"); code != 1 {
+			t.Fatalf("exit = %d, want 1: %s", code, h.stderr())
+		}
+		for _, want := range []string{"p384-mldsa65", "device_key_alg_not_allowed", "--alg p384", "--alg p256", "no key was enrolled"} {
+			if !strings.Contains(h.stderr(), want) {
+				t.Errorf("stderr lacks %q: %s", want, h.stderr())
+			}
+		}
+		if h.stdout() != "" || len(b.devices) != 0 {
+			t.Errorf("stdout = %q, %d keys enrolled", h.stdout(), len(b.devices))
+		}
+		if _, err := os.Stat(h.store(t).DeviceKeyPath(h.srv.URL, "alice")); !os.IsNotExist(err) {
+			t.Errorf("a refused enrollment left its key on disk: %v", err)
+		}
+		// What the error suggests works, in the same directory.
+		h.err.Reset()
+		if code := h.run("mfa", "device", "enroll", "--alg", "p384"); code != 0 {
+			t.Fatalf("--alg p384 exit = %d: %s", code, h.stderr())
+		}
+		if _, dev := b.enrolledDevice(t); dev.suite != sigsuite.P384 {
+			t.Errorf("enrolled %s", dev.suite)
+		}
+	})
+	t.Run("unknown to the bridge", func(t *testing.T) {
+		b := newMFABridge(t)
+		// A bridge whose table lacks the suite answers device_key_alg_unknown.
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /mfa/device-keys", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(400)
+			w.Write([]byte(`{"error":{"code":"device_key_alg_unknown","message":"alg is not a signature suite this bridge knows"}}`))
+		})
+		mux.Handle("/", b.handler())
+		h := newHarness(t, "", mux)
+		b.seed(t, h)
+		if code := h.run("mfa", "device", "enroll", "--alg", "p384-mldsa87"); code != 1 {
+			t.Fatalf("exit = %d, want 1: %s", code, h.stderr())
+		}
+		for _, want := range []string{"does not know the signature suite p384-mldsa87", "device_key_alg_unknown", "--alg p256"} {
+			if !strings.Contains(h.stderr(), want) {
+				t.Errorf("stderr lacks %q: %s", want, h.stderr())
+			}
+		}
+		if _, err := os.Stat(h.store(t).DeviceKeyPath(h.srv.URL, "alice")); !os.IsNotExist(err) {
+			t.Errorf("a refused enrollment left its key on disk: %v", err)
+		}
+	})
+	t.Run("a name that is not a suite never reaches the bridge", func(t *testing.T) {
+		b := newMFABridge(t)
+		h := newHarness(t, "", b.handler())
+		b.seed(t, h)
+		for _, alg := range []string{"mldsa65", "P384", "ed25519", ""} {
+			h.err.Reset()
+			if code := h.run("mfa", "device", "enroll", "--alg", alg); code != 2 {
+				t.Errorf("--alg %q exit = %d, want 2", alg, code)
+			}
+			if !strings.Contains(h.stderr(), "p384-mldsa65") {
+				t.Errorf("--alg %q: the suites are not listed: %s", alg, h.stderr())
+			}
+		}
+		if b.enrollBody != nil || len(b.challenges) != 0 {
+			t.Error("a request was made for a suite that does not exist")
+		}
+	})
+}
+
+// A bridge from before suites existed: a p256 enrollment (which sends no
+// `alg`) works and lists as p256; another suite is refused for its key
+// shape, and the error says what such a bridge takes.
+func TestDeviceKeysAgainstABridgeFromBeforeSuites(t *testing.T) {
+	b := newMFABridge(t)
+	b.preSuites = true
+	h := newHarness(t, "", b.handler())
+	b.seed(t, h)
+
+	if code := h.run("mfa", "device", "enroll"); code != 1 {
+		t.Fatalf("hybrid exit = %d, want 1: %s", code, h.stderr())
+	}
+	if !strings.Contains(h.stderr(), "--alg p256") || !strings.Contains(h.stderr(), "no key was enrolled") {
+		t.Errorf("stderr = %q", h.stderr())
+	}
+	if _, err := os.Stat(h.store(t).DeviceKeyPath(h.srv.URL, "alice")); !os.IsNotExist(err) {
+		t.Errorf("a refused enrollment left its key on disk: %v", err)
+	}
+
+	h.err.Reset()
+	if code := h.run("mfa", "device", "enroll", "--alg", "p256"); code != 0 {
+		t.Fatalf("p256 exit = %d: %s", code, h.stderr())
+	}
+	if _, sent := b.enrollBody["alg"]; sent {
+		t.Error("a p256 enrollment named a suite")
+	}
+	h.out.Reset()
+	if code := h.run("mfa", "device", "list"); code != 0 {
+		t.Fatalf("list exit = %d: %s", code, h.stderr())
+	}
+	if !strings.Contains(h.stdout(), "ALG") || !strings.Contains(h.stdout(), "p256") {
+		t.Errorf("list = %q", h.stdout())
+	}
+	// --json is the bridge's own answer: nothing is invented into it.
+	h.out.Reset()
+	if code := h.run("mfa", "device", "list", "--json"); code != 0 {
+		t.Fatalf("list --json exit = %d: %s", code, h.stderr())
+	}
+	if strings.Contains(h.stdout(), `"alg"`) {
+		t.Errorf("--json gained a field the bridge did not send: %s", h.stdout())
+	}
+	if code := h.run("mfa", "step-up", "--device"); code != 0 {
+		t.Fatalf("step-up exit = %d: %s", code, h.stderr())
+	}
+}
+
+// --json carries the bridge's `alg` through; the admin view (whose stub
+// answer has no `alg`) shows such a key as p256.
+func TestDeviceListJSONCarriesAlgAndAnAbsentOneIsP256(t *testing.T) {
+	b := newMFABridge(t)
+	h := newHarness(t, "", b.handler())
+	b.seed(t, h)
+	if code := h.run("mfa", "device", "enroll", "--alg", "p384-mldsa44"); code != 0 {
+		t.Fatalf("enroll exit = %d: %s", code, h.stderr())
+	}
+	h.out.Reset()
+	if code := h.run("mfa", "device", "list", "--json"); code != 0 {
+		t.Fatalf("exit = %d: %s", code, h.stderr())
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(h.out.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0]["alg"] != "p384-mldsa44" {
+		t.Errorf("list --json = %s (%v)", h.stdout(), err)
+	}
+	h.out.Reset()
+	if code := h.run("mfa", "admin", "show", "bob"); code != 0 {
+		t.Fatalf("admin show exit = %d: %s", code, h.stderr())
+	}
+	if !strings.Contains(h.stdout(), "ALG") || !strings.Contains(h.stdout(), "p256") {
+		t.Errorf("admin show = %q", h.stdout())
+	}
+}
+
+// A key file from before suites existed (no `alg`) is a p256 key and keeps
+// working, and using it does not rewrite it.
+func TestAKeyFileWithoutAlgStepsUpAsP256(t *testing.T) {
+	b := newMFABridge(t)
+	h := newHarness(t, "", b.handler())
+	b.seed(t, h)
+	key, _ := devicekey.Generate(sigsuite.P256)
+	pub, _ := key.PublicKeyHex()
+	enc, _, _ := key.Marshal()
+	const id = "00000000-0000-4000-8000-000000000009"
+	b.devices[id] = stubDevice{suite: sigsuite.P256, pub: pub}
+	path := h.store(t).DeviceKeyPath(h.srv.URL, "alice")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := fmt.Sprintf(`{"endpoint":%q,"account_id":"alice","key_id":%q,"private_key_pkcs8":%q,"public_key":%q,"created_at":1}`,
+		h.srv.URL, id, enc, pub)
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.run("mfa", "step-up", "--device"); code != 0 {
+		t.Fatalf("exit = %d: %s", code, h.stderr())
+	}
+	if after, _ := os.ReadFile(path); string(after) != old {
+		t.Error("a step-up rewrote the key file")
+	}
+}
+
+// A key file naming a suite this impalactl does not know is refused, never
+// used as a p256 key; one whose key material is not of its suite likewise.
+func TestAKeyFileOfAnUnknownOrWrongSuiteIsRefused(t *testing.T) {
+	for name, c := range map[string]struct {
+		alg     string
+		want    string
+		p384Key bool
+	}{
+		"unknown suite":             {"p521-mldsa99", "not a signature suite", false},
+		"a P-256 key labelled p384": {"p384", "not a P-384 key", false},
+		"a P-384 key labelled p256": {"p256", "not a P-256 key", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newMFABridge(t)
+			h := newHarness(t, "", b.handler())
+			b.seed(t, h)
+			suite := sigsuite.P256
+			if c.p384Key {
+				suite = sigsuite.P384
+			}
+			key, _ := devicekey.Generate(suite)
+			pub, _ := key.PublicKeyHex()
+			enc, _, _ := key.Marshal()
+			const id = "00000000-0000-4000-8000-000000000009"
+			b.devices[id] = stubDevice{suite: suite, pub: pub}
+			store := h.store(t)
+			if err := store.SaveDeviceKey(&config.DeviceKey{Endpoint: h.srv.URL, AccountID: "alice", KeyID: id,
+				PrivateKey: enc, PublicKey: pub}); err != nil {
+				t.Fatal(err)
+			}
+			path := store.DeviceKeyPath(h.srv.URL, "alice")
+			data, _ := os.ReadFile(path)
+			edited := strings.Replace(string(data), `"private_key_pkcs8"`, fmt.Sprintf(`"alg": %q, "private_key_pkcs8"`, c.alg), 1)
+			if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if code := h.run("mfa", "step-up", "--device"); code != 1 {
+				t.Fatalf("exit = %d, want 1: %s", code, h.stderr())
+			}
+			if !strings.Contains(h.stderr(), c.want) {
+				t.Errorf("stderr = %q, want %q", h.stderr(), c.want)
+			}
+			if b.lastBody != nil || len(b.challenges) != 0 {
+				t.Error("a request was made with a key that should not load")
+			}
+		})
+	}
+}
+
+// An interrupted enrollment resumes with the key it generated, under that
+// key's suite; asking for another suite is an error, not a silent switch.
+func TestDeviceEnrollResumesUnderTheStoredSuite(t *testing.T) {
+	b := newMFABridge(t)
+	h := newHarness(t, "", b.handler())
+	b.seed(t, h)
+	key, _ := devicekey.Generate(sigsuite.P384)
+	pub, _ := key.PublicKeyHex()
+	enc, seed, _ := key.Marshal()
+	if err := h.store(t).SaveDeviceKey(&config.DeviceKey{Endpoint: h.srv.URL, AccountID: "alice",
+		Alg: "p384", PrivateKey: enc, MLDSASeed: seed, PublicKey: pub}); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.run("mfa", "device", "enroll", "--alg", "p384-mldsa65"); code != 1 {
+		t.Fatalf("exit = %d, want 1: %s", code, h.stderr())
+	}
+	if !strings.Contains(h.stderr(), "p384 key, not p384-mldsa65") || b.enrollBody != nil {
+		t.Errorf("stderr = %q", h.stderr())
+	}
+	h.err.Reset()
+	if code := h.run("mfa", "device", "enroll"); code != 0 {
+		t.Fatalf("resume exit = %d: %s", code, h.stderr())
+	}
+	if !strings.Contains(h.stderr(), "resuming the interrupted enrollment of the p384 key") {
+		t.Errorf("stderr = %q", h.stderr())
+	}
+	if _, dev := b.enrolledDevice(t); dev.suite != sigsuite.P384 || dev.pub != pub || b.enrollBody["alg"] != "p384" {
+		t.Errorf("enrolled %s, alg %v", dev.suite, b.enrollBody["alg"])
 	}
 }

@@ -82,6 +82,39 @@ require skey_tag "$SEP10_SKEY_TAG" "$SDK_SKEY" "$BRIDGE_SKEY"
 require mfa_pin_proof_tag "$MFA_PIN_TAG" "$LIB_MFA" "$BRIDGE_CONSTANTS"
 require mfa_device_key_tag "$MFA_DKEY_TAG" "$LIB_MFA" "$BRIDGE_CONSTANTS" "$CTL_DKEY"
 
+# P-384 (docs/pqc-p384.md §4.3 and §5.2): the certificate message of a P-384
+# issuer (version byte 0x02, every other byte the CERT vector above) with its
+# cert_id, and the two cross-signature messages of a card's P-384
+# authentication key ("IMPALA-AKEY:", with the account and card id of the SKEY
+# vectors, the P-384 generator as authPub and the P-256 generator as ecPub).
+# Pinned by the card SDK here; every other component that builds or verifies
+# these bytes (the bridge, impalactl's card setup) adds its file to these lines.
+CERT_V2=494d50414c412d434552543a02a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00112233445566778899aabbccddeeff55534443046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+CERT_V2_ID=4920434f5a147ce4560b8498ab845d06e1692c02bad40483e8e94f864b880f4c
+AKEY_TAG=494d50414c412d414b45593a
+AKEY_A=494d50414c412d414b45593a0100112233445566778899aabbccddeeffa0a1a2a3a4a5a6a7a8a9aaabacadaeaf04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f
+AKEY_B=494d50414c412d414b45593a0200112233445566778899aabbccddeeffa0a1a2a3a4a5a6a7a8a9aaabacadaeaf046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+SDK_AKEY=impala-card/sdk/src/jvmTest/kotlin/com/impala/sdk/AuthKeySdkTest.kt
+
+BRIDGE_SIGNABLE=impala-bridge/src/offline/signable.rs
+BRIDGE_CARDKEY=impala-bridge/src/cardkey.rs
+require cert_v2 "$CERT_V2" "$SDK_GOLDEN" "$BRIDGE_SIGNABLE" "$CTL_CERT"
+require cert_v2_id "$CERT_V2_ID" "$SDK_GOLDEN" "$BRIDGE_SIGNABLE" "$CTL_CERT"
+require akey_tag "$AKEY_TAG" "$SDK_AKEY" "$BRIDGE_CARDKEY" "$CTL_CERT"
+require akey_a "$AKEY_A" "$SDK_AKEY" "$BRIDGE_CARDKEY" "$CTL_CERT"
+require akey_b "$AKEY_B" "$SDK_AKEY" "$BRIDGE_CARDKEY" "$CTL_CERT"
+
+# The version-2 device-key assertion (docs/pqc-p384.md §3.2): account
+# 00112233-4455-6677-8899-aabbccddeeff, purpose 2, challenge 07 x 32, suite
+# p384-mldsa65 (0x65). Built independently by the bridge, impalactl, impala-lib
+# and the Soroban verifier.
+MFA_DKEY_V2=494d50414c412d444b45593a026502e742fbe6763496369feafa795060347c187ce29819f57635765d812546e13dfc8215f2fccc2c2b55b155fdffeef73a8a0707070707070707070707070707070707070707070707070707070707070707
+BRIDGE_MFA=impala-bridge/src/mfa/mod.rs
+CTL_DKEY_V2=impalactl/internal/devicekey/devicekey_test.go
+SOROBAN_PQ=impala-soroban/pq-verifier/src/test.rs
+LIB_DKEY_V2=impala-lib/src/test/java/com/payala/impala/card/DeviceKeyProtocolTest.kt
+require mfa_device_key_v2 "$MFA_DKEY_V2" "$BRIDGE_MFA" "$CTL_DKEY_V2" "$SOROBAN_PQ" "$LIB_DKEY_V2"
+
 if [ "$failures" -ne 0 ]; then
   echo "check-shared-vectors: $failures failure(s)"
   exit 1

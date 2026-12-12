@@ -46,3 +46,125 @@ func TestTheFakeCardsCMACMatchesRFC4493(t *testing.T) {
 		}
 	}
 }
+
+// selected is a session with the applet selected, for commands sent straight
+// to the card's dispatcher.
+func selected() *session { return &session{selected: true} }
+
+func swOf(resp []byte) uint16 { return uint16(resp[len(resp)-2])<<8 | uint16(resp[len(resp)-1]) }
+
+// The applet 0.5 read commands, as the applet answers them (ImpalaApplet.java
+// INS_GET_PERSONALIZATION, INS_GET_AUTH_KEY, INS_SIGN_AUTH_384;
+// docs/pqc-p384.md §4.2 and §5.3).
+func TestTheFakeCardAnswersTheAppletsP384Commands(t *testing.T) {
+	c := New(t)
+	s := selected()
+
+	// GET_PERSONALIZATION: P1 02 is the wide layout, every other P1 the legacy one.
+	if r := c.process(s, []byte{0x00, 0x34, 0x02, 0x00}); len(r) != 224+2 || swOf(r) != 0x9000 || r[22] != 0x00 {
+		t.Errorf("wide layout: %d bytes, SW %04X, issuerAlg %02x", len(r)-2, swOf(r), r[22])
+	}
+	for _, p1 := range []byte{0x00, 0x01, 0x03} {
+		if r := c.process(s, []byte{0x00, 0x34, p1, 0x00}); len(r) != 159+2 || swOf(r) != 0x9000 {
+			t.Errorf("P1 %02x: %d bytes, SW %04X", p1, len(r)-2, swOf(r))
+		}
+	}
+
+	// GET_AUTH_KEY: 170 bytes (format, key, binding slot), 104 (proof slot).
+	key := c.process(s, []byte{0x00, 0x3C, 0x00, 0x00})
+	if len(key) != 170+2 || swOf(key) != 0x9000 || key[0] != 0x01 || key[1] != 0x04 || key[98] != 0x30 {
+		t.Errorf("GET_AUTH_KEY key: %d bytes, SW %04X", len(key)-2, swOf(key))
+	}
+	if r := c.process(s, []byte{0x00, 0x3C, 0x01, 0x00}); len(r) != 104+2 || swOf(r) != 0x9000 || r[0] != 0x30 {
+		t.Errorf("GET_AUTH_KEY proof: %d bytes, SW %04X", len(r)-2, swOf(r))
+	}
+	if r := c.process(s, []byte{0x00, 0x3C, 0x02, 0x00}); swOf(r) != 0x6A86 {
+		t.Errorf("GET_AUTH_KEY P1 02: SW %04X, want 6A86", swOf(r))
+	}
+
+	// SIGN_AUTH_384 checks P1: an unknown form is never signed as the plain one.
+	challenge := append([]byte{0x00, 0x3D, 0x00, 0x00, 0x20}, make([]byte, 32)...)
+	if r := c.process(s, challenge); swOf(r) != 0x9000 || r[0] != 0x30 || len(r)-2 > 104 {
+		t.Errorf("SIGN_AUTH_384: SW %04X, %d bytes", swOf(r), len(r)-2)
+	}
+	challenge[2] = 0x02
+	if r := c.process(s, challenge); swOf(r) != 0x6A86 {
+		t.Errorf("SIGN_AUTH_384 P1 02: SW %04X, want 6A86", swOf(r))
+	}
+	challenge[2] = 0x01
+	if r := c.process(s, challenge); swOf(r) != 0x6690 {
+		t.Errorf("SIGN_AUTH_384 P1 01 without VERIFY_PIN: SW %04X, want 6690", swOf(r))
+	}
+	short := []byte{0x00, 0x3D, 0x00, 0x00, 0x07, 1, 2, 3, 4, 5, 6, 7}
+	if r := c.process(s, short); swOf(r) != 0x6700 {
+		t.Errorf("a 7-byte challenge: SW %04X, want 6700", swOf(r))
+	}
+
+	// The policy byte: bit 0x08 with the key.
+	if r := c.process(s, []byte{0x00, 0x39, 0x00, 0x00}); swOf(r) != 0x9000 || r[1]&0x08 == 0 {
+		t.Errorf("GET_USER_VERIFICATION policy %02x", r[1])
+	}
+
+	// A platform without P-384: 0x623D, bit clear, everything else as before.
+	none := New(t).WithoutP384()
+	for _, ins := range []byte{0x3C, 0x3D} {
+		apdu := []byte{0x00, ins, 0x00, 0x00}
+		if ins == 0x3D {
+			apdu = append(apdu, append([]byte{0x20}, make([]byte, 32)...)...)
+		}
+		if r := none.process(s, apdu); swOf(r) != 0x623D {
+			t.Errorf("INS %02X without P-384: SW %04X, want 623D", ins, swOf(r))
+		}
+	}
+	if r := none.process(s, []byte{0x00, 0x39, 0x00, 0x00}); r[1]&0x08 != 0 {
+		t.Errorf("policy %02x reports a key the card does not have", r[1])
+	}
+	if r := none.process(s, []byte{0x00, 0x34, 0x02, 0x00}); len(r) != 224+2 {
+		t.Errorf("a 0.5 card without P-384 still answers the wide layout: %d bytes", len(r)-2)
+	}
+
+	// Applet 0.4: the new INS are unknown and P1 is ignored.
+	old := New(t)
+	old.Minor = 4
+	for _, apdu := range [][]byte{{0x00, 0x3C, 0x00, 0x00}, {0x00, 0x3C, 0x01, 0x00}, append([]byte{0x00, 0x3D, 0x00, 0x00, 0x20}, make([]byte, 32)...)} {
+		if r := old.process(s, apdu); swOf(r) != 0x6D00 {
+			t.Errorf("applet 0.4, INS %02X: SW %04X, want 6D00", apdu[1], swOf(r))
+		}
+	}
+	if r := old.process(s, []byte{0x00, 0x34, 0x02, 0x00}); len(r) != 159+2 {
+		t.Errorf("applet 0.4, GET_PERSONALIZATION P1 02: %d bytes, want 159", len(r)-2)
+	}
+	if r := old.process(s, []byte{0x00, 0x39, 0x00, 0x00}); r[1]&0x08 != 0 {
+		t.Errorf("applet 0.4 policy %02x", r[1])
+	}
+}
+
+// Under a P-384 issuer the legacy layout has no room for the key or the
+// certificate: both read as zero there, and the wide layout carries them.
+func TestTheFakeCardsLayoutsUnderAP384Issuer(t *testing.T) {
+	c := New(t)
+	c.IssuerPub = append([]byte{0x04}, make([]byte, 96)...)
+	c.IssuerPub[1], c.IssuerPub[96] = 0xAA, 0xBB
+	c.Cert = make([]byte, 104)
+	c.Cert[0], c.Cert[1], c.Cert[103] = 0x30, 102, 0xCC
+	s := selected()
+	legacy := c.process(s, []byte{0x00, 0x34, 0x00, 0x00})
+	if len(legacy) != 159+2 || !allZero(legacy[22:159]) {
+		t.Errorf("legacy layout under a P-384 issuer: %x", legacy)
+	}
+	wide := c.process(s, []byte{0x00, 0x34, 0x02, 0x00})
+	if len(wide) != 224+2 || wide[22] != 0x02 || wide[23] != 0x04 || wide[119] != 0xBB || wide[120] != 0x30 || wide[223] != 0xCC {
+		t.Errorf("wide layout under a P-384 issuer: %x", wide)
+	}
+	// A P-256 issuer: the same bytes in both, left-aligned in the wide slots.
+	c.IssuerPub = append([]byte{0x04}, make([]byte, 64)...)
+	c.IssuerPub[64] = 0xDD
+	c.Cert = c.Cert[:70]
+	c.Cert[1] = 68
+	legacy = c.process(s, []byte{0x00, 0x34, 0x00, 0x00})
+	wide = c.process(s, []byte{0x00, 0x34, 0x02, 0x00})
+	if legacy[22] != 0x04 || legacy[86] != 0xDD || legacy[87] != 0x30 ||
+		wide[22] != 0x01 || wide[23] != 0x04 || wide[87] != 0xDD || !allZero(wide[88:120]) || wide[120] != 0x30 || !allZero(wide[190:224]) {
+		t.Errorf("P-256 issuer:\nlegacy %x\nwide   %x", legacy, wide)
+	}
+}

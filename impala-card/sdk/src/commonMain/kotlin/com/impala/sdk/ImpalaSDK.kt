@@ -8,6 +8,7 @@ import com.impala.sdk.apdu4j.CommandAPDU
 import com.impala.sdk.apdu4j.CommandAPDU.Companion.decodeHexString_imp
 import com.impala.sdk.apdu4j.CommandAPDU.Companion.encodeHexString_imp
 import com.impala.sdk.apdu4j.ResponseAPDU
+import com.impala.sdk.models.AuthCardKey
 import com.impala.sdk.models.CardPersonalization
 import com.impala.sdk.models.ImpalaCardUser
 import com.impala.sdk.models.ImpalaException
@@ -356,8 +357,11 @@ class ImpalaSDK(
      * @param accountId 16-byte account UUID
      * @param currency 4-byte currency tag
      * @param programId 16-byte issuer program id
-     * @param certificateDer the issuer's DER ECDSA signature over the CERT message (8..72 bytes)
-     * @param issuerPubKey the 65-byte issuer public key; null when the card was program-bound at install
+     * @param certificateDer the issuer's DER ECDSA signature over the CERT message: 8..72 bytes
+     *   from a P-256 issuer (CERT version 0x01, SHA-256), 8..104 from a P-384 one (version
+     *   0x02, SHA-384; applet 0.5 on a card with P-384, else 0x623D at part B)
+     * @param issuerPubKey the 65-byte (P-256) or 97-byte (P-384) issuer public key; null when
+     *   the card was program-bound at install
      * @param initialReceiveCounter the replacement/issuance floor for the receive counter
      * @throws ImpalaException on a closed channel or any card-side refusal
      */
@@ -373,8 +377,15 @@ class ImpalaSDK(
         require(accountId.size == 16) { "accountId must be 16 bytes" }
         require(currency.size == 4) { "currency must be 4 bytes" }
         require(programId.size == 16) { "programId must be 16 bytes" }
-        TransferProtocol.trimDer(certificateDer) // validates DER shape (8..72, 0x30 LL)
-        issuerPubKey?.let { require(it.size == 65 && it[0] == 0x04.toByte()) { "issuerPubKey must be a 65-byte uncompressed point" } }
+        issuerPubKey?.let {
+            require((it.size == 65 || it.size == 97) && it[0] == 0x04.toByte()) {
+                "issuerPubKey must be a 65-byte (P-256) or 97-byte (P-384) uncompressed point"
+            }
+        }
+        // Validates the DER shape (0x30 LL) and the size the issuer's curve allows.
+        // Bound at install, the curve is the card's to know: up to 104 here.
+        if (issuerPubKey != null && issuerPubKey.size == 65) TransferProtocol.trimDer(certificateDer)
+        else TransferProtocol.trimDer384(certificateDer)
 
         val identity = PersonalizationProtocol.identityPart(accountId, currency, programId, initialReceiveCounter)
         secureTx(personalizeCmd(Constants.P1_PERSONALIZE_IDENTITY.toInt(), identity))
@@ -411,12 +422,37 @@ class ImpalaSDK(
     }
 
     /**
-     * Reads GET_PERSONALIZATION (INS 0x34, 159 bytes) and parses it.
+     * Reads GET_PERSONALIZATION (INS 0x34) and parses it. The wide layout is
+     * asked for (P1 0x02, 224 bytes): it is the one that can show a P-384
+     * issuer. An applet before 0.5 ignores P1 and answers the legacy 159
+     * bytes; the two are told apart by length.
      *
      * @throws ImpalaException on an unexpected length or a card error
      */
     @Throws(ImpalaException::class)
     fun getPersonalization(): CardPersonalization {
+        val resp = tx(CommandAPDU(0x00, Constants.INS_GET_PERSONALIZATION.toInt(), Constants.P1_PERSONALIZATION_WIDE.toInt(), 0x00))
+        if (resp.data.size != Constants.PERSONALIZATION_LENGTH.toInt() &&
+            resp.data.size != Constants.PERSONALIZATION_WIDE_LENGTH.toInt()
+        ) {
+            throw ImpalaException(
+                "Expected ${Constants.PERSONALIZATION_LENGTH} or ${Constants.PERSONALIZATION_WIDE_LENGTH} bytes for GET_PERSONALIZATION, got ${resp.data.size}"
+            )
+        }
+        return try {
+            PersonalizationProtocol.parsePersonalization(resp.data)
+        } catch (e: IllegalArgumentException) {
+            throw ImpalaException("GET_PERSONALIZATION: ${e.message}")
+        }
+    }
+
+    /**
+     * Reads GET_PERSONALIZATION in the legacy layout (P1 0x00, 159 bytes), as
+     * every applet since 0.2 answers it. On a card with a P-384 issuer the
+     * issuer key and the certificate read as absent there.
+     */
+    @Throws(ImpalaException::class)
+    fun getLegacyPersonalization(): CardPersonalization {
         val resp = tx(CommandAPDU(Constants.INS_GET_PERSONALIZATION))
         if (resp.data.size != Constants.PERSONALIZATION_LENGTH.toInt()) {
             throw ImpalaException("Expected ${Constants.PERSONALIZATION_LENGTH} bytes for GET_PERSONALIZATION, got ${resp.data.size}")
@@ -465,8 +501,9 @@ class ImpalaSDK(
     /**
      * Signs an outgoing transfer (SIGN_TRANSFER_V2, INS 0x30). The card signs the
      * tagged 89-byte XFER message over the 60-byte signable and returns the
-     * 209-byte envelope tail; both DER slots are trimmed into the returned
-     * [TransferEnvelope].
+     * envelope tail: 209 bytes from a card of a P-256 issuer, 241 from one of
+     * a P-384 issuer (a 104-byte certificate slot). Both DER slots are trimmed
+     * into the returned [TransferEnvelope], which remembers which it was.
      *
      * @param userPin the 4-digit user PIN (or "0000" for a PIN-less transfer)
      * @param signable the 60-byte signable transaction data
@@ -490,26 +527,33 @@ class ImpalaSDK(
         payload.fill(0)
         val resp = try { tx(cmd) } finally { cmd.wipe() }
         val data = resp.data
-        if (data.size != Constants.TRANSFER_RESPONSE_LENGTH.toInt()) {
-            throw ImpalaException("Expected ${Constants.TRANSFER_RESPONSE_LENGTH} bytes for SIGN_TRANSFER_V2, got ${data.size}")
+        val p384Issuer = data.size == Constants.TRANSFER_RESPONSE_LENGTH_P384.toInt()
+        if (!p384Issuer && data.size != Constants.TRANSFER_RESPONSE_LENGTH.toInt()) {
+            throw ImpalaException(
+                "Expected ${Constants.TRANSFER_RESPONSE_LENGTH} or ${Constants.TRANSFER_RESPONSE_LENGTH_P384} bytes for SIGN_TRANSFER_V2, got ${data.size}"
+            )
         }
         val sig = TransferProtocol.trimDer(data.copyOfRange(0, 72))
         val pubKey = data.copyOfRange(72, 137)
-        val cert = TransferProtocol.trimDer(data.copyOfRange(137, 209))
-        return TransferEnvelope(signable, sig, pubKey, cert)
+        val cert = if (p384Issuer) TransferProtocol.trimDer384(data.copyOfRange(137, 241))
+        else TransferProtocol.trimDer(data.copyOfRange(137, 209))
+        return TransferEnvelope(signable, sig, pubKey, cert, p384Issuer)
     }
 
     /**
      * Verifies and accepts an incoming transfer (VERIFY_TRANSFER_V2, INS 0x31) in
-     * two phases: P1=0x00 stages the 60-byte signable, P1=0x01 sends the 209-byte
-     * tail (`pad72(sig) ‖ pubKey ‖ pad72(cert)`) which the card verifies and credits.
+     * two phases: P1=0x00 stages the 60-byte signable, P1=0x01 sends the tail
+     * (`pad72(sig) ‖ pubKey ‖ pad72(cert)`, 209 bytes; with `pad104(cert)`, 241
+     * bytes, for an envelope of a P-384 issuer) which the card verifies and
+     * credits. A card takes only the tail of its own issuer's size (0x6C02).
      */
     @Throws(ImpalaException::class)
     fun verifyTransferV2(env: TransferEnvelope) {
-        verifyTransferV2(env.signable, env.signature, env.pubKey, env.certificate)
+        tx(CommandAPDU(0x00, Constants.INS_VERIFY_TRANSFER_V2.toInt(), 0x00, 0x00, env.signable))
+        tx(CommandAPDU(0x00, Constants.INS_VERIFY_TRANSFER_V2.toInt(), 0x01, 0x00, env.tail()))
     }
 
-    /** @see verifyTransferV2 */
+    /** [verifyTransferV2] for the parts of an envelope of a P-256 issuer (a 209-byte tail). */
     @Throws(ImpalaException::class)
     fun verifyTransferV2(signable: ByteArray, signature: ByteArray, pubKey: ByteArray, certificate: ByteArray) {
         require(signable.size == Constants.SIGNABLE_LENGTH.toInt()) { "Signable data must be ${Constants.SIGNABLE_LENGTH} bytes" }
@@ -583,6 +627,76 @@ class ImpalaSDK(
             throw ImpalaException("Expected ${Constants.ED25519_SIG_LENGTH} bytes for SIGN_SEP10, got ${resp.data.size}")
         }
         return resp.data
+    }
+
+    // --- P-384 authentication key (applet 0.5, docs/pqc-p384.md) ---
+
+    /**
+     * Reads GET_AUTH_KEY (INS 0x3C, two exchanges: P1 0x00 for the 170-byte
+     * key response, P1 0x01 for the 104-byte proof slot): the card's P-384
+     * authentication key and the two cross-signatures that bind it to the
+     * card's P-256 key, account and card id.
+     *
+     * @return the key, or null when the card has none: a platform without
+     *   P-384 answers 0x623D, and an applet older than 0.5 does not know the
+     *   command (0x6D00)
+     * @throws ImpalaException on an unexpected length or any other card error
+     */
+    @Throws(ImpalaException::class)
+    fun getAuthKey(): AuthCardKey? {
+        val ins = Constants.INS_GET_AUTH_KEY.toInt()
+        val key = try {
+            tx(CommandAPDU(0x00, ins, Constants.P1_AUTH_KEY_KEY.toInt(), 0x00)).data
+        } catch (e: ImpalaException) {
+            if (e.statusWord == 0x623D || e.statusWord == 0x6D00) return null
+            throw e
+        }
+        val proof = tx(CommandAPDU(0x00, ins, Constants.P1_AUTH_KEY_PROOF.toInt(), 0x00)).data
+        return try {
+            AuthCardKey.parse(key, proof)
+        } catch (e: IllegalArgumentException) {
+            throw ImpalaException("GET_AUTH_KEY: ${e.message}")
+        }
+    }
+
+    /**
+     * Signs a bridge-issued authentication challenge with the card's P-384
+     * authentication key (SIGN_AUTH_384, INS 0x3D): ECDSA/SHA-384 over the
+     * same message [signAuthChallenge] signs, `"IMPALA-AUTH:" ‖ accountId(16)
+     * ‖ challenge`. A card that reports the key (policy bit 0x08 of
+     * [getUserVerification]) signs a sign-in challenge with both commands and
+     * the client sends both signatures; a server that has the key registered
+     * counts this one and no other (`CardAuthFlow.signBoth`). A card without
+     * the key answers 0x623D, an applet older than 0.5 0x6D00.
+     *
+     * @param challenge the bridge-issued challenge (8 to 64 bytes)
+     * @return the DER-encoded ECDSA signature (8..104 bytes)
+     */
+    @Throws(ImpalaException::class)
+    fun signAuthChallenge384(challenge: ByteArray): ByteString {
+        require(challenge.size in 8..64) { "Challenge must be 8-64 bytes" }
+        return getSignedNonce384(challenge, pinProof = false)
+    }
+
+    /**
+     * [signPinProof] with the card's P-384 authentication key (SIGN_AUTH_384
+     * P1=0x01): ECDSA/SHA-384 over `"IMPALA-APIN:" ‖ accountId(16) ‖
+     * challenge`, which the applet produces only while the user PIN is
+     * verified (0x6690 otherwise, 0x6985 without a provisioned PIN).
+     */
+    @Throws(ImpalaException::class)
+    fun signPinProof384(challenge: ByteArray): ByteString {
+        require(challenge.size in 8..64) { "Challenge must be 8-64 bytes" }
+        return getSignedNonce384(challenge, pinProof = true)
+    }
+
+    private fun getSignedNonce384(nonce: ByteArray, pinProof: Boolean): ByteString {
+        val p1 = if (pinProof) Constants.P1_SIGN_AUTH_PIN_PROOF else Constants.P1_SIGN_AUTH_PLAIN
+        val data = tx(CommandAPDU(0x00, Constants.INS_SIGN_AUTH_384.toInt(), p1.toInt(), 0x00, nonce)).data
+        if (data.size !in 8..Constants.MAX_SIG_LENGTH_384.toInt()) {
+            throw ImpalaException("Expected a DER signature of 8..${Constants.MAX_SIG_LENGTH_384} bytes for SIGN_AUTH_384, got ${data.size}")
+        }
+        return data.toByteString()
     }
 
     /**

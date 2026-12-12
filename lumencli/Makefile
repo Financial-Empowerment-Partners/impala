@@ -26,7 +26,7 @@ GO ?= go
 # detector. Every container also sets GOTOOLCHAIN=local so that an image whose
 # Go is older than go.mod's requirement fails loudly instead of silently
 # downloading a newer toolchain inside the container.
-GOIMAGE ?= golang:1.26-bookworm
+GOIMAGE ?= golang:1.27-bookworm
 
 VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  = -s -w -X lumencli/internal/cli.version=$(VERSION) -X lumencli/internal/stellar.appVersion=$(VERSION)

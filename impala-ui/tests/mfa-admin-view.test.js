@@ -93,6 +93,28 @@ describe('normalizeAccountMfa + accountFactorSummary', () => {
         expect(fs.canBeMfa).toBe(false);
     });
 
+    it('shows a device key\'s signature suite, and only hybrid suites as post-quantum', () => {
+        const key = (alg) => V.normalizeDeviceKey({ key_id: 'k', alg }).suite;
+        expect(key('p256')).toEqual({ name: 'p256', label: 'P-256', postQuantum: false, known: true });
+        expect(key('p384')).toEqual({ name: 'p384', label: 'P-384', postQuantum: false, known: true });
+        expect(key('p384-mldsa65')).toEqual({
+            name: 'p384-mldsa65', label: 'P-384 + ML-DSA-65', postQuantum: true, known: true
+        });
+        expect(key('p384-mldsa44').postQuantum).toBe(true);
+        expect(key('p384-mldsa87').postQuantum).toBe(true);
+        // A bridge before migration 043 sends no alg: its keys are P-256.
+        expect(V.normalizeDeviceKey({ key_id: 'k' }).suite.name).toBe('p256');
+        expect(key(null).name).toBe('p256');
+        expect(key('').name).toBe('p256');
+    });
+
+    it('shows a suite it does not know neutrally, never as post-quantum (deploy skew)', () => {
+        for (const alg of ['p521-mldsa87', 'P384', 'constructor', '__proto__', 42, {}]) {
+            const s = V.deviceKeySuite(alg);
+            expect(s).toEqual({ name: '', label: 'Unknown suite', postQuantum: false, known: false });
+        }
+    });
+
     it('marks a malformed device_keys list', () => {
         expect(V.normalizeAccountMfa({ device_keys: 'nope' }).deviceKeysMalformed).toBe(true);
         expect(V.normalizeAccountMfa({ device_keys: [] }).deviceKeysMalformed).toBe(false);

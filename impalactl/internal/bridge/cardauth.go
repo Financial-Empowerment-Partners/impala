@@ -41,11 +41,18 @@ type CardChallengeResponse struct {
 	ExpiresIn int64  `json:"expires_in"`
 }
 
-// CardTokenRequest is POST /auth/card: hex DER signatures.
+// CardTokenRequest is POST /auth/card: hex DER signatures. Signature and
+// PinProof are the card's P-256 ones, in the fields they always had;
+// SignatureP384 and PinProofP384 are the same statements signed with the
+// card's P-384 authentication key (SIGN_AUTH_384), sent beside them by a
+// card that has one (docs/pqc-p384.md §4.4). The bridge decides which
+// counts. Left out for every other card, whose body is what it always was.
 type CardTokenRequest struct {
 	CardID          string `json:"card_id"`
 	Signature       string `json:"signature"`
+	SignatureP384   string `json:"signature_p384,omitempty"`
 	PinProof        string `json:"pin_proof,omitempty"`
+	PinProofP384    string `json:"pin_proof_p384,omitempty"`
 	DeviceKeyID     string `json:"device_key_id,omitempty"`
 	DeviceSignature string `json:"device_signature,omitempty"`
 }

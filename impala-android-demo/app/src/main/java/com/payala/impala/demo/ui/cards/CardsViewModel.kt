@@ -11,6 +11,7 @@ import com.impala.sdk.models.StellarCardKey
 import com.payala.impala.card.CardStellarKeys
 import com.payala.impala.demo.api.BridgeApiService
 import com.payala.impala.demo.api.BridgeErrors
+import com.payala.impala.demo.card.CardAuthKeyRegistration
 import com.payala.impala.demo.card.CardStore
 import com.payala.impala.demo.card.StoredCard
 import com.payala.impala.demo.log.AppLogger
@@ -47,6 +48,13 @@ import retrofit2.HttpException
  * same `POST /card`. They are checked here first, and left out (the card then
  * registers for the legacy sign-in only) when they do not verify for this
  * card and account; the bridge makes the decision that counts.
+ *
+ * A card with a P-384 authentication key (applet 0.5) has that key registered
+ * right after (`PUT /card/auth-key`: `POST /card` does not carry it), again
+ * only when its cross-signatures verify here. That second request can fail
+ * without undoing the first: the card is registered and signs in with its
+ * P-256 key until the key is accepted, which the next card login tries again.
+ * [Event.Registered.authKey] says how it went.
  */
 class CardsViewModel : ViewModel() {
 
@@ -68,7 +76,15 @@ class CardsViewModel : ViewModel() {
     }
 
     sealed class Event {
-        data class Registered(val card: StoredCard) : Event()
+        /**
+         * `POST /card` succeeded. [authKey] is what became of the card's P-384
+         * authentication key: `NoKey` for a card without one, `Registered`, or
+         * a failure to show ([CardAuthKeyRegistration.Outcome.isFailure]).
+         */
+        data class Registered(
+            val card: StoredCard,
+            val authKey: CardAuthKeyRegistration.Outcome = CardAuthKeyRegistration.Outcome.NoKey
+        ) : Event()
         data class Refused(val refusal: Refusal, val detail: String = "") : Event()
         /** The bridge refused; [message] is shown verbatim. */
         data class BridgeRefused(val message: String) : Event()
@@ -210,7 +226,9 @@ class CardsViewModel : ViewModel() {
                 store.save(accountId, card)
                 _cards.value = store.list(accountId)
                 AppLogger.i("Cards", "Card registered: ${identity.wireCardId}")
-                _events.value = Event.Registered(card)
+                // The card is registered whatever happens next; its P-384 key is a second request.
+                val authKey = CardAuthKeyRegistration.register(api, identity, "Cards")
+                _events.value = Event.Registered(card, authKey)
             } else {
                 _events.value = Event.BridgeRefused(response.message)
             }

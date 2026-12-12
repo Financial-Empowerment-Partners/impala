@@ -321,7 +321,7 @@ func TestSendPaymentSuccessReturnsLocalHash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := New(f.network()).SendPayment(kp, dest, "10", nil)
+	got, err := New(f.network()).SendPayment(kp, dest, "10", Asset{}, nil)
 	if err != nil {
 		t.Fatalf("SendPayment: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestSendPaymentHorizonTimeoutIsAmbiguous(t *testing.T) {
 	kp, _ := wallet.ParseSecret(seed)
 
 	before := time.Now()
-	_, err := New(f.network()).SendPayment(kp, dest, "10", nil)
+	_, err := New(f.network()).SendPayment(kp, dest, "10", Asset{}, nil)
 	amb := requireAmbiguous(t, err)
 
 	envs := f.submitted()
@@ -383,7 +383,7 @@ func TestSendPaymentClientTimeoutIsAmbiguous(t *testing.T) {
 	kp, _ := wallet.ParseSecret(seed)
 
 	start := time.Now()
-	_, err := NewWithTimeout(f.network(), 200*time.Millisecond).SendPayment(kp, dest, "10", nil)
+	_, err := NewWithTimeout(f.network(), 200*time.Millisecond).SendPayment(kp, dest, "10", Asset{}, nil)
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("submit took %s: the timeout override did not apply", time.Since(start))
 	}
@@ -412,7 +412,7 @@ func TestSendPaymentRejectionIsPlain(t *testing.T) {
 	})
 	kp, _ := wallet.ParseSecret(seed)
 
-	_, err := New(f.network()).SendPayment(kp, dest, "10", nil)
+	_, err := New(f.network()).SendPayment(kp, dest, "10", Asset{}, nil)
 	if err == nil {
 		t.Fatal("SendPayment succeeded on a 400")
 	}
@@ -449,7 +449,7 @@ func TestSendPaymentDialFailureIsPlain(t *testing.T) {
 		return real.RoundTrip(r)
 	})}
 
-	_, err := c.SendPayment(kp, dest, "10", nil)
+	_, err := c.SendPayment(kp, dest, "10", Asset{}, nil)
 	if err == nil {
 		t.Fatal("SendPayment succeeded")
 	}
@@ -474,7 +474,7 @@ func TestSendPaymentHashMismatchIsAmbiguous(t *testing.T) {
 	})
 	kp, _ := wallet.ParseSecret(seed)
 
-	_, err := New(f.network()).SendPayment(kp, dest, "10", nil)
+	_, err := New(f.network()).SendPayment(kp, dest, "10", Asset{}, nil)
 	amb := requireAmbiguous(t, err)
 	if hash, _ := envelopeHash(t, f.submitted()[0]); amb.Hash != hash {
 		t.Errorf("Hash = %s, want the local %s", amb.Hash, hash)

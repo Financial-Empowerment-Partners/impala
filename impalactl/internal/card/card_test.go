@@ -109,7 +109,7 @@ func TestSecureChannelUnwrapsADataResponse(t *testing.T) {
 	defer sc.Close()
 	for i := 0; i < 2; i++ {
 		d, err := sc.Transmit("read the version", "GET_VERSION", 0x64, 0, 0, nil)
-		if err != nil || len(d) != 10 || d[3] != 4 {
+		if err != nil || len(d) != 10 || d[3] != 5 {
 			t.Fatalf("wrapped GET_VERSION %d: %x, %v", i, d, err)
 		}
 	}

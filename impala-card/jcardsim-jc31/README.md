@@ -23,6 +23,9 @@ depends on (`../README.md`, "Platform dependencies"):
 - on a JavaCard 3.0.5 card, whether the primitives of the software Ed25519
   engine are there: ECDH that returns both coordinates, custom curve
   parameters, SHA-512, a 256-bit AES key object, enough transient memory;
+- at any level, whether it has P-384 (384-bit EC keys and ECDSA with
+  SHA-384): the applet's authentication key and P-384 issuer keys need it
+  (`docs/pqc-p384.md` in the repository root);
 - which CAP the card loads in the first place (a CAP converted for JavaCard
   3.1 does not load on a 3.0.5 card).
 
@@ -47,17 +50,25 @@ in a vpcd cfg, `DEMO_CARD_PLATFORM` in the demo kit).
 | `jc305-no-aes256` | 3.0.5 | No 256-bit AES key objects | legacy card | does not load |
 | `jc305-small-ram` | 3.0.5 | 512 bytes of deselect-transient memory: the engine's work area does not fit | legacy card | does not load |
 | `jc305-tight-ram` | 3.0.5 | 1024 bytes: the engine fits, the SEP-10 challenge stage does not | legacy card | does not load |
+| `jc305-no-p384` | 3.0.5 | No P-384: 384-bit EC keys and `Signature.ALG_ECDSA_SHA_384` are refused | Stellar key (soft), no authentication key | does not load |
 | `jc31` | 3.1 | EdDSA as `SIG_CIPHER_EDDSA` with `ALG_NULL` | Stellar key (soft) | Stellar key (native) |
 | `jc31-sha512` | 3.1 | EdDSA as `SIG_CIPHER_EDDSA` with `ALG_SHA_512` only | Stellar key (soft) | Stellar key (native) |
 | `jc32` | 3.2 | EdDSA as `SIG_CIPHER_EDDSA` and as `SIG_CIPHER_EDDSA_ED25519` | Stellar key (soft) | Stellar key (native) |
 | `jc32-per-curve` | 3.2 | Ed25519 only as `SIG_CIPHER_EDDSA_ED25519` | Stellar key (soft) | Stellar key (native) |
 | `jc32-no-eddsa` | 3.2 | No EdDSA (it is optional at every level) | Stellar key (soft) | legacy card |
 | `jc32-no-key-import` | 3.2 | Generates Ed25519 keys, refuses to load a private one | Stellar key (soft) | legacy card |
+| `jc32-no-p384` | 3.2 | No P-384 | Stellar key (soft), no authentication key | Stellar key (native), no authentication key |
 
 The two right-hand columns are the contract, pinned by
 `sdk/src/jvmTest/.../CardHardwareInteropTest.kt` on the real applet. "Legacy
 card" means the applet installed and works without a Stellar key (flag `0x80`
 clear, `GET_STELLAR_KEY` answers `0x623C`, `SIGN_AUTH` and transfers work).
+P-384 is a second, independent axis: every model but the two `-no-p384` ones
+has it, and on those every CAP gives a card with a P-384 authentication key
+that also takes a P-384 issuer key. "No authentication key" means the applet
+installed and works without P-384 (policy bit `0x08` of
+`GET_USER_VERIFICATION` clear, `GET_AUTH_KEY` and `SIGN_AUTH_384` answer
+`0x623D`, a 97-byte issuer key is refused with `0x623D`).
 The 3.1 and 3.2 models also have everything `jc305` has, so the default CAP
 runs on them. A model for a case that is not listed is one `CardPlatform`
 builder call:
@@ -81,6 +92,7 @@ is what fleet testing on hardware finds out (`../scardutil/README.md`).
 | Custom curve parameters: computed, refused, or computed wrongly | the key agreement and `KeyPair.genKeyPair()`; "wrongly" returns the negative of the right point from both, so the card agrees with itself and only a known-answer test can tell |
 | SHA-512 | `MessageDigest.getInstance` |
 | 256-bit AES key objects | `KeyBuilder.buildKey` |
+| P-384: `Signature.ALG_ECDSA_SHA_384` and 384-bit EC key objects | `Signature.getInstance(byte, boolean)` and `KeyBuilder.buildKey` (`NO_SUCH_ALGORITHM` where the model has no P-384) |
 | Transient memory, per clearing event | `JCSystem.makeTransient*Array`: `SystemException.NO_TRANSIENT_SPACE` when the card's budget is used up |
 
 Not simulated, on any model: transient EC private keys (jcardsim has none, so
@@ -146,7 +158,7 @@ names on one classpath would be resolved by order. This module therefore
 | 3.1: `KeyBuilder.buildXECKey`, `TYPE_XEC`, `ATTR_PUBLIC`, `ATTR_PRIVATE` | added to jcardsim's `KeyBuilder` by the patcher |
 | 3.1: `Signature.SIG_CIPHER_EDDSA`, `SIG_CIPHER_EDDSAPH`; 3.2: `SIG_CIPHER_EDDSA_ED25519`, `SIG_CIPHER_EDDSA_ED448`, `SIG_CIPHER_EDDSAPH_ED25519`, `SIG_CIPHER_EDDSAPH_ED448` | constants added by the patcher (values 13 to 18, as in the API jars of the vendored kits) |
 | `KeyPair(PublicKey, PrivateKey)` over XEC keys, `genKeyPair(AlgorithmParameterSpec)` | source; jcardsim's own `KeyPair` logic is kept for every other key type |
-| Static factories that depend on the card: `Signature.getInstance(byte, byte, byte, boolean)`, `KeyAgreement.getInstance`, `MessageDigest.getInstance`, `KeyBuilder.buildKey(byte, short, boolean)`, `JCSystem.makeTransientByteArray` / `ShortArray` / `BooleanArray` / `ObjectArray` | the original is kept as `jcardsim<Name>`; the method of the original name calls a hook in `Jc31`, which asks the card's platform and then falls through |
+| Static factories that depend on the card: `Signature.getInstance(byte, boolean)` and `Signature.getInstance(byte, byte, byte, boolean)`, `KeyAgreement.getInstance`, `MessageDigest.getInstance`, `KeyBuilder.buildKey(byte, short, boolean)`, `JCSystem.makeTransientByteArray` / `ShortArray` / `BooleanArray` / `ObjectArray` | the original is kept as `jcardsim<Name>`; the method of the original name calls a hook in `Jc31`, which asks the card's platform and then falls through |
 
 The Ed25519 itself is the JDK's (15+), an implementation independent of the
 applet's own (`Ed25519Soft`), which is what makes it useful as a second
@@ -161,10 +173,13 @@ nothing else may depend on `com.klinec:jcardsim` directly.
   JavaCard API, misuse, the EdDSA profiles, and that jcardsim's own algorithms
   are still reached.
 - `applet/src/jvmTest/.../CardPlatformTest.kt`: the model (levels, presets,
-  each optional algorithm switched off on its own, the two custom-curve
-  failures, the memory budget) and both Ed25519 engines on each card model.
+  each optional algorithm switched off on its own, P-384 among them, the two
+  custom-curve failures, the memory budget) and both Ed25519 engines on each
+  card model.
 - `sdk/src/jvmTest/.../CardHardwareInteropTest.kt`: the real applet, every
   CAP on every card model, and the memory it takes.
+- `sdk/src/jvmTest/.../P384InteropTest.kt`: the applet's P-384 authentication
+  key and P-384 issuers, on cards with P-384 and on the two models without.
 - `simulator/src/jvmTest/.../CardHardwareSimulatorTest.kt`: the hardware
   options of the TCP server and the vpcd simulator, and the CAP files against
   `CapVariant`.

@@ -78,7 +78,13 @@ data class MfaStatusResponse(
 /** `POST /mfa/challenge`: a single-use step-up / enrollment challenge. */
 data class MfaChallengeResponse(val challenge: String, val expires_in: Long)
 
-/** `POST /mfa/step-up`: add a factor (`totp`, `card` or `device`) to this session. */
+/**
+ * `POST /mfa/step-up`: add a factor (`totp`, `card` or `device`) to this
+ * session. A card step-up by a card with a P-384 authentication key carries
+ * both of its signatures, as a card sign-in does ([CardAuthRequest]):
+ * [signature] / [pin_proof] under the P-256 key and [signature_p384] /
+ * [pin_proof_p384] under the P-384 key. Nulls are omitted.
+ */
 data class StepUpRequest(
     val mfa_type: String,
     val code: String? = null,
@@ -88,6 +94,8 @@ data class StepUpRequest(
     val pin_proof: String? = null,
     val key_id: String? = null,
     val device_signature: String? = null,
+    val signature_p384: String? = null,
+    val pin_proof_p384: String? = null,
 )
 
 data class StepUpResponse(
@@ -97,7 +105,14 @@ data class StepUpResponse(
     val temporal_token: String? = null,
 )
 
-/** `POST /mfa/device-keys`: enroll a phone device key proven by signing a challenge. */
+/**
+ * `POST /mfa/device-keys`: enroll a phone device key proven by signing a
+ * challenge. [alg] is the key's signature suite by name (docs/pqc-p384.md
+ * §3.3); it is sent only for a suite other than `p256` (null is omitted, and
+ * an absent `alg` is `p256` to every bridge), so a `p256` enrollment is still
+ * accepted by a bridge from before the suites. [public_key] and [signature]
+ * are hex of that suite's shapes (130 / 194 hex for `p256` / `p384`).
+ */
 data class EnrollDeviceKeyRequest(
     val public_key: String,
     val label: String? = null,
@@ -105,17 +120,25 @@ data class EnrollDeviceKeyRequest(
     val user_verification: String? = "none",
     val challenge: String,
     val signature: String,
+    val alg: String? = null,
 )
 
 data class EnrollDeviceKeyResponse(val success: Boolean = false, val key_id: String? = null)
 
-/** One active device key from `GET /mfa/device-keys`. */
+/**
+ * One active device key from `GET /mfa/device-keys`. [alg] is the key's
+ * signature suite by name; a bridge from before the suites sends none, and
+ * such a key is `p256` (`SignatureSuite.ofListedKey`). The key may be one
+ * this app could not have made (a hybrid `p384-mldsa65` key enrolled by
+ * impalactl): it is listed all the same.
+ */
 data class DeviceKeyView(
     val key_id: String,
     val label: String? = null,
     val platform: String? = null,
     val user_verification: String = "none",
     val created_at_unix: Long = 0,
+    val alg: String? = null,
 )
 
 /** `PUT /mfa/policy`: turn the account's own MFA requirement on or off. */

@@ -21,9 +21,9 @@ import (
 // version identifies a build. It is a var so release builds can stamp it:
 //
 //	go build -ldflags "-X lumencli/internal/cli.version=..."
-var version = "0.4.0"
+var version = "0.5.0"
 
-var usage = `lumencli ` + version + ` — a command-line wallet for Stellar Lumens (XLM)
+var usage = `lumencli ` + version + ` — a command-line wallet for Stellar Lumens (XLM) and stablecoins
 
 Usage:
   lumencli [global flags] <command> [flags]
@@ -36,8 +36,10 @@ Commands:
   balance <address>  Show the balances of an account
   history <address>  Show the transaction history of an account
   tx <hash>          Show one transaction: status, fee, memo, operations
-  send               Send XLM to another account
-  receive            Show your address for receiving XLM
+  send               Send XLM, or with --asset USDC, USDT0 or another issued asset
+  receive            Show your address for receiving funds
+  trustline add      Let your account hold an issued asset (USDC, USDT0, ...)
+  trustline remove   Close a trustline (its balance must be zero)
   sep10 info <home-domain>       Show a server's SEP-10 settings (stellar.toml)
   sep10 challenge <home-domain>  Fetch and check a SEP-10 challenge; nothing is signed
   sep10 inspect [<envelope>]     Decode a SEP-10 challenge offline (or from stdin)
@@ -54,8 +56,23 @@ Global flags (may appear before or after the command):
   Supply both --horizon-url and --network-passphrase with any --network name to
   target a custom network (e.g. futurenet or a local Horizon).
 
-Fund-moving commands (send, account create) require an explicit confirmation on
-mainnet; pass --yes to skip the prompt for non-interactive use.
+Commands that submit a transaction (send, account create, trustline add|remove)
+require an explicit confirmation on mainnet; pass --yes to skip the prompt for
+non-interactive use.
+
+Assets (send --asset, trustline --asset, history --asset):
+  native | XLM              The lumen (send's default)
+  USDC | USDT0              The stablecoin whose issuer you configured in
+                            $%s / $%s
+  CODE:ISSUER               Any issued asset, by its issuer's full G... address
+
+  An asset is its code AND its issuer: codes are not unique, and anyone can
+  issue an asset named USDC. lumencli has no built-in issuer; take it from the
+  issuer's own documentation, and note that it differs between mainnet and
+  testnet. An account must open a trustline before it can hold or receive an
+  issued asset: "trustline add --asset USDC [--limit <amount>]". Each trustline
+  raises the account's minimum XLM balance by one base reserve. send checks
+  the destination's trustline before your secret is read.
 
 History (history <address>):
   --limit <n>       Stop after the newest n entries (0 = full history)
@@ -184,7 +201,8 @@ func Run(args []string) int {
 
 func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintf(w, usage,
-		netcfg.EnvNetwork, netcfg.EnvHorizonURL, netcfg.EnvPassphrase, EnvCardPIN, EnvSecret)
+		netcfg.EnvNetwork, netcfg.EnvHorizonURL, netcfg.EnvPassphrase,
+		EnvUSDCIssuer, EnvUSDT0Issuer, EnvCardPIN, EnvSecret)
 }
 
 func (a *App) run(args []string) int {
@@ -225,6 +243,8 @@ func (a *App) run(args []string) int {
 		return a.runSend(opts, cmdArgs)
 	case "receive":
 		return a.runReceive(opts, cmdArgs)
+	case "trustline":
+		return a.runTrustline(opts, cmdArgs)
 	case "sep10":
 		return a.runSep10(opts, cmdArgs)
 	case "card":

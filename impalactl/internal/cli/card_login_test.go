@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"impalactl/internal/devicekey"
 	"impalactl/internal/sep10"
 	"impalactl/internal/sep10/sep10test"
+	"impalactl/internal/sigsuite"
 )
 
 const testnetPassphrase = "Test SDF Network ; September 2015"
@@ -33,7 +35,12 @@ const testnetPassphrase = "Test SDF Network ; September 2015"
 // cardBridge is a stub bridge for card sign-in that checks what it receives
 // the way the bridge does: the server and card Ed25519 signatures over the
 // challenge hash, the card's ECDSA signature over the legacy message, PIN
-// proofs and device assertions over the value the card signed.
+// proofs and device assertions over the value the card signed. Which of a
+// card's two keys counts is the bridge's rule (docs/pqc-p384.md §4.4,
+// cardkey.rs CardSigningKey::presented): a card row with an authentication
+// key (authRegistered) is verified under the `_p384` field only, and the
+// P-256 field is not looked at; any other row under the P-256 field, and the
+// `_p384` field is not looked at.
 type cardBridge struct {
 	t      *testing.T
 	card   *cardtest.Card
@@ -47,8 +54,10 @@ type cardBridge struct {
 	postStatus      int
 	mutate          func(*sep10test.Spec)
 	registered      bool // the card's Stellar key is registered
+	authRegistered  bool // the card's P-384 authentication key is registered
 	tokenAccount    string
-	deviceKey       []byte // registered device public key (65 bytes)
+	deviceKey       []byte         // registered device public key, in its suite's shape
+	deviceSuite     sigsuite.Suite // its suite; unset, p256
 	deviceKeyID     string
 
 	mu          sync.Mutex
@@ -78,39 +87,57 @@ func (b *cardBridge) token(amr []string) string {
 	return mfaToken(b.t, sub, "view-only", amr, false, time.Hour)
 }
 
-func (b *cardBridge) verifyECDSA(tag string, challenge []byte, sigHex string) bool {
+// verifyECDSA verifies the card's signature over tag ‖ account ‖ challenge
+// under the one key that counts for this card row: p256 is the request's
+// P-256 field, p384 its `_p384` twin. ok is whether the statement is proven;
+// offered whether the request made it at all (under either key).
+func (b *cardBridge) verifyECDSA(tag string, challenge []byte, p256, p384 string) (ok, offered bool) {
+	offered = p256 != "" || p384 != ""
+	msg := append(append([]byte(tag), b.card.Account[:]...), challenge...)
+	if b.authRegistered {
+		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P384(), b.card.AuthPub())
+		sig, herr := hex.DecodeString(p384)
+		if err != nil || herr != nil || p384 == "" || len(sig) > 104 {
+			return false, offered
+		}
+		h := sha512.Sum384(msg)
+		return ecdsa.VerifyASN1(pub, h[:], sig), offered
+	}
 	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), b.card.ECPub())
-	if err != nil {
-		return false
+	sig, herr := hex.DecodeString(p256)
+	if err != nil || herr != nil || p256 == "" || len(sig) > 72 {
+		return false, offered
+	}
+	h := sha256.Sum256(msg)
+	return ecdsa.VerifyASN1(pub, h[:], sig), offered
+}
+
+// verifyDevice checks a device assertion under the suite the key was
+// enrolled with (deviceSuite; unset, a p256 key from before suites existed).
+func (b *cardBridge) verifyDevice(purpose byte, challenge []byte, sigHex string) bool {
+	suite := b.deviceSuite
+	if suite == 0 {
+		suite = sigsuite.P256
 	}
 	sig, err := hex.DecodeString(sigHex)
 	if err != nil {
 		return false
 	}
-	msg := append(append([]byte(tag), b.card.Account[:]...), challenge...)
-	h := sha256.Sum256(msg)
-	return ecdsa.VerifyASN1(pub, h[:], sig)
-}
-
-func (b *cardBridge) verifyDevice(purpose byte, challenge []byte, sigHex string) bool {
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), b.deviceKey)
+	msg, err := devicekey.Message(suite, purpose, b.account(), challenge)
 	if err != nil {
 		return false
 	}
-	sig, _ := hex.DecodeString(sigHex)
-	msg, err := devicekey.Message(purpose, b.account(), challenge)
-	if err != nil {
-		return false
-	}
-	h := sha256.Sum256(msg)
-	return ecdsa.VerifyASN1(pub, h[:], sig)
+	return suite.Verify(b.deviceKey, msg, sig)
 }
 
 // extras checks the optional factors and returns the amr they add, or false.
 func (b *cardBridge) extras(body map[string]string, challenge []byte, purpose byte) ([]string, bool) {
 	var amr []string
-	if p := body["pin_proof"]; p != "" {
-		if !b.verifyECDSA("IMPALA-APIN:", challenge, p) {
+	// A PIN proof that was offered and does not verify under the key that
+	// counts (which includes one offered only under the other key) refuses
+	// the sign-in; it is never dropped.
+	if ok, offered := b.verifyECDSA("IMPALA-APIN:", challenge, body["pin_proof"], body["pin_proof_p384"]); offered {
+		if !ok {
 			return nil, false
 		}
 		amr = append(amr, "pin")
@@ -239,7 +266,7 @@ func (b *cardBridge) handler() http.Handler {
 			return
 		}
 		ch, _ := hex.DecodeString(b.legacyCh[len(b.legacyCh)-1])
-		if !b.verifyECDSA("IMPALA-AUTH:", ch, body["signature"]) {
+		if ok, _ := b.verifyECDSA("IMPALA-AUTH:", ch, body["signature"], body["signature_p384"]); !ok {
 			status(w, 401)
 			return
 		}
@@ -372,9 +399,10 @@ func TestCardLoginWithSEP10AndPIN(t *testing.T) {
 
 func TestCardLoginWithADeviceKey(t *testing.T) {
 	h, _, b, spec := cardHarness(t, nil)
-	priv, _ := devicekey.Generate()
-	pub, _ := devicekey.PublicKeyHex(&priv.PublicKey)
-	enc, _ := devicekey.MarshalPrivate(priv)
+	// A key file from before suites existed: P-256, and no `alg` in it.
+	priv, _ := devicekey.Generate(sigsuite.P256)
+	pub, _ := priv.PublicKeyHex()
+	enc, _, _ := priv.Marshal()
 	b.deviceKey, _ = hex.DecodeString(pub)
 	b.deviceKeyID = "00000000-0000-4000-8000-000000000001"
 	if err := h.store(t).SaveDeviceKey(&config.DeviceKey{Endpoint: h.srv.URL, AccountID: b.account(),
@@ -394,6 +422,47 @@ func TestCardLoginWithADeviceKey(t *testing.T) {
 	}
 	if !strings.Contains(h.stderr(), "sc dev mfa") {
 		t.Errorf("stderr = %s", h.stderr())
+	}
+}
+
+// A card sign-in's device factor is signed under the stored key's suite, on
+// both the SEP-10 path (purpose 0x04) and the legacy one (0x03).
+func TestCardLoginWithADeviceKeyOfEverySuite(t *testing.T) {
+	for _, suite := range []sigsuite.Suite{sigsuite.P384, sigsuite.P384MLDSA44, sigsuite.P384MLDSA65, sigsuite.P384MLDSA87} {
+		t.Run(suite.Name(), func(t *testing.T) {
+			h, _, b, spec := cardHarness(t, nil)
+			key, err := devicekey.Generate(suite)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub, _ := key.PublicKeyHex()
+			enc, seed, _ := key.Marshal()
+			b.deviceKey, _ = hex.DecodeString(pub)
+			b.deviceSuite = suite
+			b.deviceKeyID = "00000000-0000-4000-8000-000000000001"
+			if err := h.store(t).SaveDeviceKey(&config.DeviceKey{Endpoint: h.srv.URL, AccountID: b.account(),
+				KeyID: b.deviceKeyID, Alg: suite.Name(), PrivateKey: enc, MLDSASeed: seed, PublicKey: pub}); err != nil {
+				t.Fatal(err)
+			}
+			if code := h.run("login", "--card", spec, "--device"); code != 0 {
+				t.Fatalf("exit = %d: %s", code, h.stderr())
+			}
+			if b.lastExtras["device_key_id"] != b.deviceKeyID || !strings.Contains(h.stderr(), "sc dev mfa") {
+				t.Errorf("extras = %v stderr = %s", b.lastExtras, h.stderr())
+			}
+			h.err.Reset()
+			if code := h.run("login", "--card", spec, "--device", "--no-sep10"); code != 0 {
+				t.Fatalf("legacy exit = %d: %s", code, h.stderr())
+			}
+			if !strings.Contains(h.stderr(), "sc dev mfa") {
+				t.Errorf("stderr = %s", h.stderr())
+			}
+			// The same key under another suite's verification proves nothing.
+			b.deviceSuite = sigsuite.P256
+			if code := h.run("login", "--card", spec, "--device"); code == 0 {
+				t.Error("an assertion verified under a suite the key is not of")
+			}
+		})
 	}
 }
 
@@ -649,7 +718,7 @@ func TestCardInfo(t *testing.T) {
 		t.Fatalf("exit = %d: %s", code, h.stderr())
 	}
 	addr, _ := sep10.EncodeAccountID(c.StellarPub())
-	for _, want := range []string{"0.4", "ea94fa5b0f6b2abc1626bc50c0bd5e17", "00112233-4455-6677-8899-aabbccddeeff",
+	for _, want := range []string{"0.5", "ea94fa5b0f6b2abc1626bc50c0bd5e17", "00112233-4455-6677-8899-aabbccddeeff",
 		"personalized", addr, "soft engine", "REQUIRED to sign in", "5 tries left", "SEP-10"} {
 		if !strings.Contains(h.stdout(), want) {
 			t.Errorf("missing %q:\n%s", want, h.stdout())

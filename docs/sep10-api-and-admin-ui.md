@@ -123,7 +123,8 @@ its public key) and posts the result.
 ### 2.4 The token: `POST /auth/sep10`
 
 `{"transaction": "<base64>"}` as JSON, or `transaction=<base64>` as
-`application/x-www-form-urlencoded`. At most 8192 characters; the whole body at most 16 KiB.
+`application/x-www-form-urlencoded`. At most 8192 characters; the whole body at most 24 KiB
+(room for a hybrid device-key assertion, [`pqc-p384.md`](pqc-p384.md) §3).
 
 ```json
 {
@@ -181,7 +182,7 @@ Errors use the bridge's envelope, `{"error": {"code": "…", "message": "…"}}`
 | 401 | `unauthorized` | One of rules 3, 5, 7, 8, 9 | Fall back to the legacy card challenge (the key may not be registered, or the account is privileged) |
 | 404 | none (no body) | The bridge does not offer SEP-10 | Fall back to the legacy card challenge |
 | 408 | | The request took longer than 10 s | Stop and show it; the holder taps again |
-| 413 | | Body over 16 KiB | A bug |
+| 413 | | Body over 24 KiB | A bug |
 | 429 | `rate_limited` | A budget or the lockout; `Retry-After` in seconds | Stop and show it. **Never** a reason to fall back |
 | 500 | `internal_error` | Redis or the database is unavailable. The bridge fails closed: this is never turned into a 401 | Stop and show it |
 | 503 | `sep10_unavailable` | No key in service, this instance's key ring is stale, or the global challenge ceiling | Fall back to the legacy card challenge |
@@ -198,7 +199,7 @@ to fall back, in the same tap, and everything else is an error the user sees.
 | Token requests per account, after a verified signature | 10 per 60 s |
 | Lockout of an `(account, source)` pair | 5 bad signatures over live challenges, 15 minutes |
 | Challenge lifetime | `SEP10_CHALLENGE_TTL_SECS` (default 300; 60 to 900) |
-| Body / `transaction` | 16 KiB / 8192 characters |
+| Body / `transaction` | 24 KiB / 8192 characters |
 | Request timeout | 10 s, then 408 |
 
 ### 2.8 Browsers

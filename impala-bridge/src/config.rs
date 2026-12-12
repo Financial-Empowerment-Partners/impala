@@ -207,6 +207,14 @@ pub struct Config {
     /// biometric-bound (`MFA_DEVICE_BIOMETRIC` = `claimed`) or never (`off`,
     /// default — the bridge does not verify platform key attestation).
     pub mfa_device_biometric: String,
+    /// Signature suites a new device key may be enrolled with
+    /// (`MFA_DEVICE_KEY_ALGS`, comma-separated `sigsuite` names; unset = every
+    /// accepted suite). Raw: `validate_device_key_policy` parses it and an
+    /// unknown name is a startup failure, never a silent default.
+    pub mfa_device_key_algs: Option<String>,
+    /// Signature suites a device-key assertion is accepted under
+    /// (`MFA_DEVICE_KEY_ACCEPT_ALGS`; unset = every suite).
+    pub mfa_device_key_accept_algs: Option<String>,
     /// Max delivery attempts before an admin-webhook delivery is marked failed.
     pub admin_webhook_max_attempts: u32,
     /// Consecutive-failure count after which a webhook is auto-disabled.
@@ -697,6 +705,78 @@ impl std::fmt::Debug for Config {
 }
 
 /// Hard policy gate: wildcard CORS is forbidden on pubnet. `Ok(())` otherwise.
+/// Which signature suites device keys may use (`docs/pqc-p384.md` §3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceKeyPolicy {
+    /// Suites a new key may be enrolled with.
+    pub enroll: Vec<crate::sigsuite::Suite>,
+    /// Suites an assertion is accepted under.
+    pub accept: Vec<crate::sigsuite::Suite>,
+}
+
+impl DeviceKeyPolicy {
+    /// Every suite for both: the policy of a bridge with nothing configured.
+    #[cfg(test)]
+    pub fn permissive() -> Self {
+        DeviceKeyPolicy {
+            enroll: crate::sigsuite::ALL_SUITES.to_vec(),
+            accept: crate::sigsuite::ALL_SUITES.to_vec(),
+        }
+    }
+}
+
+/// Parse a comma-separated list of suite names. An unknown name, a repeated
+/// one or an empty list is an error: a typo must not widen the policy.
+fn parse_suite_list(var: &str, raw: &str) -> Result<Vec<crate::sigsuite::Suite>, String> {
+    let mut out = Vec::new();
+    for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let suite = crate::sigsuite::Suite::from_name(name).ok_or_else(|| {
+            let known: Vec<&str> = crate::sigsuite::ALL_SUITES
+                .iter()
+                .map(|s| s.name())
+                .collect();
+            format!(
+                "{var}: '{name}' is not a signature suite (known: {})",
+                known.join(", ")
+            )
+        })?;
+        if out.contains(&suite) {
+            return Err(format!("{var}: '{name}' is listed twice"));
+        }
+        out.push(suite);
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "{var} is set but names no signature suite; unset it for the default"
+        ));
+    }
+    Ok(out)
+}
+
+/// Resolve the device-key suite policy. Fatal at startup on any error.
+///
+/// `MFA_DEVICE_KEY_ACCEPT_ALGS` defaults to every suite. `MFA_DEVICE_KEY_ALGS`
+/// defaults to the accepted suites and must be a subset of them: enrolling a
+/// key whose assertions would then be refused is a configuration mistake.
+pub fn validate_device_key_policy(config: &Config) -> Result<DeviceKeyPolicy, String> {
+    let accept = match config.mfa_device_key_accept_algs.as_deref() {
+        Some(raw) => parse_suite_list("MFA_DEVICE_KEY_ACCEPT_ALGS", raw)?,
+        None => crate::sigsuite::ALL_SUITES.to_vec(),
+    };
+    let enroll = match config.mfa_device_key_algs.as_deref() {
+        Some(raw) => parse_suite_list("MFA_DEVICE_KEY_ALGS", raw)?,
+        None => accept.clone(),
+    };
+    if let Some(orphan) = enroll.iter().find(|s| !accept.contains(s)) {
+        return Err(format!(
+            "MFA_DEVICE_KEY_ALGS allows enrolling '{}' keys but MFA_DEVICE_KEY_ACCEPT_ALGS \
+             does not accept them",
+            orphan.name()
+        ));
+    }
+    Ok(DeviceKeyPolicy { enroll, accept })
+}
+
 pub fn validate_cors_policy(
     network: &StellarNetwork,
     cors_allowed_origins: &str,
@@ -1039,6 +1119,13 @@ pub fn load_config() -> Config {
         })
         .unwrap_or_else(|| crate::constants::MFA_DEVICE_BIOMETRIC_OFF.to_string());
 
+    let mfa_device_key_algs = env::var("MFA_DEVICE_KEY_ALGS")
+        .ok()
+        .or_else(|| from_file("mfa_device_key_algs"));
+    let mfa_device_key_accept_algs = env::var("MFA_DEVICE_KEY_ACCEPT_ALGS")
+        .ok()
+        .or_else(|| from_file("mfa_device_key_accept_algs"));
+
     let admin_webhook_max_attempts = env::var("ADMIN_WEBHOOK_MAX_ATTEMPTS")
         .ok()
         .or_else(|| from_file("admin_webhook_max_attempts"))
@@ -1355,6 +1442,8 @@ pub fn load_config() -> Config {
         mfa_max_age_secs,
         mfa_card_pin_trust,
         mfa_device_biometric,
+        mfa_device_key_algs,
+        mfa_device_key_accept_algs,
         admin_webhook_max_attempts,
         admin_webhook_disable_threshold,
         admin_webhook_poll_secs,
@@ -1445,6 +1534,8 @@ pub(crate) fn test_config() -> Config {
         mfa_max_age_secs: crate::constants::MFA_MAX_AGE_SECS_DEFAULT,
         mfa_card_pin_trust: crate::constants::MFA_CARD_PIN_TRUST_CERTIFIED.to_string(),
         mfa_device_biometric: crate::constants::MFA_DEVICE_BIOMETRIC_OFF.to_string(),
+        mfa_device_key_algs: None,
+        mfa_device_key_accept_algs: None,
         admin_webhook_max_attempts: DEFAULT_ADMIN_WEBHOOK_MAX_ATTEMPTS,
         admin_webhook_disable_threshold: DEFAULT_ADMIN_WEBHOOK_DISABLE_THRESHOLD,
         admin_webhook_poll_secs: DEFAULT_ADMIN_WEBHOOK_POLL_SECS,
@@ -1499,6 +1590,46 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_key_policy_defaults_to_every_suite() {
+        let cfg = test_config();
+        assert_eq!(
+            validate_device_key_policy(&cfg).unwrap(),
+            DeviceKeyPolicy::permissive()
+        );
+    }
+
+    #[test]
+    fn device_key_policy_parses_lists_and_refuses_mistakes() {
+        use crate::sigsuite::{MlDsa, Suite};
+        let mut cfg = test_config();
+        cfg.mfa_device_key_accept_algs = Some("p384-mldsa65, p384 ,p256".to_string());
+        let policy = validate_device_key_policy(&cfg).unwrap();
+        assert_eq!(
+            policy.accept,
+            [Suite::P384MlDsa(MlDsa::L65), Suite::P384, Suite::P256]
+        );
+        // Unset enroll list follows the accepted suites.
+        assert_eq!(policy.enroll, policy.accept);
+
+        cfg.mfa_device_key_algs = Some("p384-mldsa65".to_string());
+        let policy = validate_device_key_policy(&cfg).unwrap();
+        assert_eq!(policy.enroll, [Suite::P384MlDsa(MlDsa::L65)]);
+
+        // Enrolling what would then be refused is a configuration mistake.
+        cfg.mfa_device_key_algs = Some("p384-mldsa87".to_string());
+        assert!(validate_device_key_policy(&cfg)
+            .unwrap_err()
+            .contains("p384-mldsa87"));
+
+        // A typo never widens the policy to the default.
+        for bad in ["p384,mldsa65", "P384", "", " , ", "p384,p384"] {
+            cfg.mfa_device_key_algs = None;
+            cfg.mfa_device_key_accept_algs = Some(bad.to_string());
+            assert!(validate_device_key_policy(&cfg).is_err(), "{bad:?}");
+        }
+    }
+
     use super::*;
 
     /// `main.rs` logs `Config: {:?}` at startup under DEBUG_MODE, so the

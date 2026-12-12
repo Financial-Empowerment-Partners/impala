@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"impalactl/internal/bridge"
 	"impalactl/internal/config"
 	"impalactl/internal/devicekey"
+	"impalactl/internal/sigsuite"
 )
 
 // Multi-factor sessions (docs/mfa-card-pin-biometrics.md).
@@ -29,7 +31,9 @@ var mfaSubcommands = []string{
 	"status                       Show this session's factors and whether they satisfy the account",
 	"step-up --totp|--device      Add a factor to this session (new tokens replace the stored ones)",
 	"totp enroll [--replace]      Enroll TOTP: prints the otpauth URI (it carries the shared secret)",
-	"device enroll [--label L]    Make a key on this machine a second factor (possession, not biometric)",
+	"device enroll [--label L] [--alg SUITE]",
+	"                             Make a key on this machine a second factor (possession, not biometric);",
+	"                             SUITE is p256, p384, p384-mldsa44, p384-mldsa65 (default) or p384-mldsa87",
 	"device list                  List the account's device keys",
 	"device revoke <key-id>       Revoke a device key (and forget it here if it is this machine's)",
 	"admin show <account-id>      An account's factor summary (accounts-read roles)",
@@ -299,7 +303,7 @@ func (a *App) stepUp(s *session, method string) (*bridge.StepUpResponse, []byte,
 
 	req := bridge.StepUpRequest{MFAType: method, Code: code}
 	if devKey != nil {
-		priv, err := devicekey.ParsePrivate(devKey.PrivateKey, devKey.PublicKey)
+		signer, err := deviceSigner(devKey)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -311,7 +315,7 @@ func (a *App) stepUp(s *session, method string) (*bridge.StepUpResponse, []byte,
 		if err != nil {
 			return nil, nil, fmt.Errorf("step-up challenge: %w", err)
 		}
-		sig, err := devicekey.Assert(priv, devicekey.PurposeStepUp, s.claims.Subject, challenge)
+		sig, err := signer.Assert(devicekey.PurposeStepUp, s.claims.Subject, challenge)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -388,6 +392,17 @@ func decodeChallenge32(h string) ([]byte, error) {
 		return nil, fmt.Errorf("the bridge's challenge is not %d bytes of hex", devicekey.ChallengeLength)
 	}
 	return b, nil
+}
+
+// deviceSigner opens a stored device key for signing, under the suite stored
+// with it: a file's suite is never guessed, and never changed after the
+// fact.
+func deviceSigner(key *config.DeviceKey) (*devicekey.Key, error) {
+	suite, err := key.Suite()
+	if err != nil {
+		return nil, fmt.Errorf("device key: %w", err)
+	}
+	return devicekey.Parse(suite, key.PrivateKey, key.MLDSASeed, key.PublicKey)
 }
 
 // deviceKeyFor loads this machine's completed device key for (endpoint,
@@ -467,6 +482,8 @@ func (a *App) runDeviceEnroll(opts options, args []string) int {
 	fs := a.newFlagSet("mfa device enroll")
 	bindGlobalFlags(fs, &opts)
 	label := fs.String("label", devicekey.Platform, "a name for this key in listings")
+	alg := fs.String("alg", devicekey.DefaultSuite.Name(),
+		"the key's signature suite: "+strings.Join(sigsuite.Names(), ", "))
 	rest, err := parseArgs(fs, args)
 	if err != nil {
 		return parseCode(err)
@@ -474,6 +491,12 @@ func (a *App) runDeviceEnroll(opts options, args []string) int {
 	if len(rest) > 0 {
 		return a.usageErr("mfa device enroll takes no positional arguments")
 	}
+	suite, err := sigsuite.FromName(*alg)
+	if err != nil {
+		return a.usageErr("--alg: %v", err)
+	}
+	algChosen := false
+	fs.Visit(func(f *flag.Flag) { algChosen = algChosen || f.Name == "alg" })
 	s, err := a.openSession(opts)
 	if err != nil {
 		return a.fail("%v", err)
@@ -497,27 +520,39 @@ func (a *App) runDeviceEnroll(opts options, args []string) int {
 	if key == nil {
 		// The private key is written before the bridge is asked: a key the
 		// bridge accepts must never be one this machine failed to keep.
-		priv, err := devicekey.Generate()
+		generated, err := devicekey.Generate(suite)
 		if err != nil {
 			return a.fail("generate the device key: %v", err)
 		}
-		pub, err := devicekey.PublicKeyHex(&priv.PublicKey)
+		pub, err := generated.PublicKeyHex()
 		if err != nil {
 			return a.fail("%v", err)
 		}
-		enc, err := devicekey.MarshalPrivate(priv)
+		enc, seed, err := generated.Marshal()
 		if err != nil {
 			return a.fail("%v", err)
 		}
 		key = &config.DeviceKey{Endpoint: endpoint, AccountID: account, Label: strings.TrimSpace(*label),
-			PrivateKey: enc, PublicKey: pub}
+			Alg: suite.Name(), PrivateKey: enc, MLDSASeed: seed, PublicKey: pub}
 		if err := store.SaveDeviceKey(key); err != nil {
 			return a.fail("%v", err)
 		}
 	} else {
-		fmt.Fprintf(a.err, "resuming the interrupted enrollment of the key in %s\n", path)
+		// A resumed key keeps the suite it was generated with: the bridge may
+		// already hold it.
+		stored, err := key.Suite()
+		if err != nil {
+			return a.fail("%s: %v", path, err)
+		}
+		if algChosen && stored != suite {
+			return a.fail("the interrupted enrollment in %s is of a %s key, not %s: run "+
+				"`impalactl mfa device enroll` without --alg to resume it, or remove that file to start over",
+				path, stored, suite)
+		}
+		suite = stored
+		fmt.Fprintf(a.err, "resuming the interrupted enrollment of the %s key in %s\n", suite, path)
 	}
-	priv, err := devicekey.ParsePrivate(key.PrivateKey, key.PublicKey)
+	signer, err := deviceSigner(key)
 	if err != nil {
 		return a.fail("%v", err)
 	}
@@ -541,12 +576,19 @@ func (a *App) runDeviceEnroll(opts options, args []string) int {
 		forgetFresh()
 		return a.fail("%v", err)
 	}
-	sig, err := devicekey.Assert(priv, devicekey.PurposeEnroll, account, challenge)
+	sig, err := signer.Assert(devicekey.PurposeEnroll, account, challenge)
 	if err != nil {
 		forgetFresh()
 		return a.fail("%v", err)
 	}
+	// A p256 enrollment names no suite: that is the request a bridge from
+	// before suites existed accepts.
+	wireAlg := ""
+	if suite != sigsuite.P256 {
+		wireAlg = suite.Name()
+	}
 	res, raw, err := s.c.EnrollDeviceKey(ctx, bridge.EnrollDeviceKeyRequest{
+		Alg:              wireAlg,
 		PublicKey:        key.PublicKey,
 		Label:            key.Label,
 		Platform:         devicekey.Platform,
@@ -564,7 +606,7 @@ func (a *App) runDeviceEnroll(opts options, args []string) int {
 			return a.fail("%v: an earlier, interrupted enrollment registered this key; find it in "+
 				"`impalactl mfa device list` and revoke it, then enroll again", err)
 		}
-		return a.fail("%v", err)
+		return a.fail("%v", enrollRefusal(suite, err))
 	}
 	if !res.Success || strings.TrimSpace(res.KeyID) == "" {
 		return a.fail("the bridge answered without a key id; the key is kept in %s and "+
@@ -582,11 +624,31 @@ func (a *App) runDeviceEnroll(opts options, args []string) int {
 			{"Device key:", res.KeyID},
 			{"Account:", account},
 			{"Label:", dash(key.Label)},
+			{"Algorithm:", suite.Name()},
 			{"Platform:", devicekey.Platform},
 			{"User verification:", devicekey.UserVerification},
 			{"Key file:", path},
 		})
 	})
+}
+
+// enrollRefusal says what a refused enrollment means for the suite that was
+// asked for. Nothing was registered and the generated key is already gone.
+func enrollRefusal(suite sigsuite.Suite, err error) error {
+	const retry = "no key was enrolled; `--alg p384` or `--alg p256` may be accepted"
+	switch code := bridge.ErrorCode(err); {
+	case code == "device_key_alg_unknown":
+		return fmt.Errorf("this bridge does not know the signature suite %s (%w): %s", suite, err, retry)
+	case code == "device_key_alg_not_allowed":
+		return fmt.Errorf("this bridge does not enroll %s device keys (%w): its operator restricts the "+
+			"suites a new key may use (MFA_DEVICE_KEY_ALGS); %s", suite, err, retry)
+	case code == "bad_request" && suite != sigsuite.P256:
+		// A bridge from before suites existed ignores `alg` and refuses the
+		// key for its shape.
+		return fmt.Errorf("%w (if this bridge predates signature suites it enrolls only `--alg p256`; "+
+			"no key was enrolled)", err)
+	}
+	return err
 }
 
 func (a *App) runDeviceList(opts options, args []string) int {
@@ -629,9 +691,9 @@ func renderDeviceKeys(w io.Writer, keys []bridge.DeviceKey, local string) {
 		if k.CreatedAtUnix > 0 {
 			created = time.Unix(k.CreatedAtUnix, 0).UTC().Format(time.RFC3339)
 		}
-		rows = append(rows, []string{id, str(k.Label), str(k.Platform), dash(k.UserVerification), created})
+		rows = append(rows, []string{id, str(k.Label), str(k.Platform), dash(k.UserVerification), created, k.Suite()})
 	}
-	table(w, []string{"KEY ID", "LABEL", "PLATFORM", "USER VERIFICATION", "CREATED"}, rows)
+	table(w, []string{"KEY ID", "LABEL", "PLATFORM", "USER VERIFICATION", "CREATED", "ALG"}, rows)
 }
 
 // localKeyID is this machine's completed device key id for the pair, or "".

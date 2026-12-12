@@ -22,5 +22,6 @@
 mod card_issuer;
 mod custodial_intent;
 mod harness;
+mod pqc;
 mod reserve;
 mod sep10;

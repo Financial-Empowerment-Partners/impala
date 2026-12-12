@@ -104,7 +104,7 @@ notices 6
 check "the holder alone cannot finish it: the bridge refuses the certificate (exit $rc_alone, HTTP 403: certifying a card needs keys-manage)" \
   sh -c "[ $rc_alone -eq 1 ] && grep -q '403' '$ERR'"
 ci="$(card_info)"
-check_jq "that run stopped half-way and the card shows it: initialized, with a P-256 key and per-card SCP03 keys, registered by its holder, not personalized" \
+check_jq "that run stopped half-way and the card shows it: initialized, with its P-256 key and per-card SCP03 keys, registered by its holder, not personalized" \
   '.state=="initialized" and (.flags | index("scp03-default-keys")) == null and (.flags | index("personalized")) == null and (.ec_pubkey | length) == 130 and .issuer_certificate==false' "$ci"
 CARD_ID="$(printf '%s' "$ci" | jq -r '.card_id // empty')"
 
@@ -138,10 +138,17 @@ check_eval "card $CARD_ID is registered for the holder and certified by the brid
   "[ \"\$(psql_impala -tAc \"select count(*) from card where lower(card_id)=lower('$CARD_ID') and account_id='$DEMO_HOLDER_ID' and is_delete=false and cert_issuer_version>=1 and length(issuer_cert_hex)>0 and certified_at is not null\" | tr -d '[:space:]')\" = 1 ]"
 check_eval "the card row holds the Stellar address and both cross-signatures the bridge verified" \
   "[ \"\$(psql_impala -tAc \"select count(*) from card where lower(card_id)=lower('$CARD_ID') and is_delete=false and stellar_address='$STELLAR' and length(stellar_binding_sig)>=16 and length(stellar_proof_sig)=128\" | tr -d '[:space:]')\" = 1 ]"
+ev_actor_of() { printf '%s' "$events" | jq -r "[.events[] | select(.event_type==\"$1\" and ((.payload.card_id // \"\") | ascii_downcase)==\"$(lower "$CARD_ID")\")][0].account_id // empty"; }
 ev_for() { printf '%s' "$events" | jq "[.events[] | select(.event_type==\"$1\" and ((.payload.card_id // \"\") | ascii_downcase)==\"$(lower "$CARD_ID")\")] | length"; }
 events="$(bridge_api GET "/admin/events?since=$EV0&limit=500" "$OPERATOR_TOKEN")"
 check "events: card.registered once (by the holder), custody.card_certified once (by the operator), card.stellar_key_registered once" \
   [ "$(ev_for card.registered)" = 1 -a "$(ev_for custody.card_certified)" = 1 -a "$(ev_for card.stellar_key_registered)" = 1 ]
+# Applet 0.5: the card's P-384 authentication key, registered after both of its cross-signatures verified
+# (docs/pqc-p384.md §4). From here on the bridge verifies this card's sign-ins under that key only.
+check_eval "the card row holds the card's P-384 authentication key and both cross-signatures the bridge verified" \
+  "[ \"\$(psql_impala -tAc \"select count(*) from card where lower(card_id)=lower('$CARD_ID') and is_delete=false and length(auth_pubkey)=194 and length(auth_binding_sig)>=16 and length(auth_proof_sig)>=16\" | tr -d '[:space:]')\" = 1 ]"
+check "events: card.auth_key_registered once, by the holder" \
+  [ "$(ev_for card.auth_key_registered)" = 1 -a "$(ev_actor_of card.auth_key_registered)" = "$DEMO_HOLDER_ID" ]
 ev_actor() { printf '%s' "$events" | jq -r "[.events[] | select(.event_type==\"$1\" and ((.payload.card_id // \"\") | ascii_downcase)==\"$(lower "$CARD_ID")\")][0].account_id // empty"; }
 check "each event names who did it: the holder registered the card and its Stellar key, the operator certified it" \
   [ "$(ev_actor card.registered)" = "$DEMO_HOLDER_ID" -a "$(ev_actor custody.card_certified)" = "$PAYALA_ADMIN_ID" -a "$(ev_actor card.stellar_key_registered)" = "$DEMO_HOLDER_ID" ]

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 )
 
@@ -68,9 +69,25 @@ func (c *Client) SetCardStellarKey(ctx context.Context, req SetCardStellarKeyReq
 	return raw, out.Err()
 }
 
+// SetCardAuthKey is PUT /card/auth-key under the holder's token: the card's
+// P-384 authentication key with its two cross-signatures (docs/pqc-p384.md
+// §4.4). A repeat of the same key succeeds; 400 invalid_auth_key_binding,
+// 409 auth_key_already_set / auth_key_in_use.
+func (c *Client) SetCardAuthKey(ctx context.Context, req SetCardAuthKeyRequest) ([]byte, error) {
+	var out Result
+	raw, err := c.put(ctx, "/card/auth-key", req, &out)
+	if err != nil {
+		return raw, err
+	}
+	return raw, out.Err()
+}
+
 // ── Wire types ─────────────────────────────────────────────────────────
 
 // CardIssuerInfo is GET /card-issuer: {configured:false}, or the active key.
+// Alg is the key's curve, "p256" or "p384" (docs/pqc-p384.md §5.1); a bridge
+// older than P-384 issuers leaves it out, and its key is P-256. PublicKeyHex
+// is 130 hex characters for a P-256 key and 194 for a P-384 one.
 type CardIssuerInfo struct {
 	Configured     bool   `json:"configured"`
 	Version        int    `json:"version"`
@@ -78,14 +95,37 @@ type CardIssuerInfo struct {
 	Fingerprint    string `json:"fingerprint"`
 	RedemptionUUID string `json:"redemption_uuid"`
 	ProgramIDHex   string `json:"program_id_hex"`
+	Alg            string `json:"alg"`
+}
+
+// IssuerAlgOf resolves an issuer key's curve from its hex length and the
+// `alg` the bridge reported: the key's length is what the card and the
+// certificate follow, and a reported alg must agree with it (an absent one
+// is an older bridge, whose keys are P-256).
+func IssuerAlgOf(publicKeyHex, alg string) (string, error) {
+	var byLength string
+	switch len(publicKeyHex) {
+	case 130:
+		byLength = "p256"
+	case 194:
+		byLength = "p384"
+	default:
+		return "", fmt.Errorf("the issuer key is %d hex characters, expected 130 (p256) or 194 (p384)", len(publicKeyHex))
+	}
+	if alg != "" && alg != byLength {
+		return "", fmt.Errorf("alg %q does not match a %d-byte issuer key (%s)", alg, len(publicKeyHex)/2, byLength)
+	}
+	return byLength, nil
 }
 
 // GenerateCardIssuerRequest is the generate body: empty for the first key;
 // a rotation names the active fingerprint and the phrase
-// "replace card-issuer <network>".
+// "replace card-issuer <network>". Alg is the new key's curve ("p256" or
+// "p384"); left out, the bridge generates a P-256 key.
 type GenerateCardIssuerRequest struct {
 	ConfirmSupersede string `json:"confirm_supersede,omitempty"`
 	ConfirmPhrase    string `json:"confirm_phrase,omitempty"`
+	Alg              string `json:"alg,omitempty"`
 }
 
 // GenerateCardIssuerResponse is the generate reply.
@@ -97,6 +137,7 @@ type GenerateCardIssuerResponse struct {
 	ProgramIDHex   string `json:"program_id_hex"`
 	Replaced       bool   `json:"replaced"`
 	Note           string `json:"note"`
+	Alg            string `json:"alg"`
 }
 
 // RegisterCardRequest is POST /card: lowercase hex ids and key.
@@ -125,6 +166,11 @@ type CertifyCardResponse struct {
 	Currency           string `json:"currency"`
 	CardMinorScale     int    `json:"card_minor_scale"`
 	Replaced           bool   `json:"replaced"`
+	// CertVersion is the CERT message's version byte (1 under a P-256 issuer,
+	// 2 under a P-384 one) and IssuerAlg the issuer key's curve; both are 0 /
+	// "" from a bridge older than P-384 issuers.
+	CertVersion int    `json:"cert_version"`
+	IssuerAlg   string `json:"issuer_alg"`
 }
 
 // SetCardStellarKeyRequest is PUT /card/stellar-key: the binding signature
@@ -134,4 +180,13 @@ type SetCardStellarKeyRequest struct {
 	StellarAddress    string `json:"stellar_address"`
 	StellarBindingSig string `json:"stellar_binding_sig"`
 	StellarProofSig   string `json:"stellar_proof_sig"`
+}
+
+// SetCardAuthKeyRequest is PUT /card/auth-key: the 97-byte P-384 point as 194
+// lowercase hex, and both signatures as lowercase hex of the trimmed DER.
+type SetCardAuthKeyRequest struct {
+	CardID         string `json:"card_id"`
+	AuthPubKey     string `json:"auth_pubkey"`
+	AuthBindingSig string `json:"auth_binding_sig"`
+	AuthProofSig   string `json:"auth_proof_sig"`
 }

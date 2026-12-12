@@ -49,7 +49,8 @@
         refunds: null,
         replenishment: null,
         ledgerPage: 1,
-        unmatchedPage: 1
+        unmatchedPage: 1,
+        dustPage: 1
     };
     var SCALED_SECTIONS = ['reserve-ledger', 'reserve-refunds', 'reserve-replenishment'];
 
@@ -709,6 +710,50 @@
         });
     }
 
+    /* ---- dust -------------------------------------------------------------- */
+
+    // Sub-threshold lumen inflows (042). They live in the journal only, as
+    // `dust_deposit` lines, so this is that kind's slice of the ledger with
+    // the columns that matter for dust: how much, from whom, which tx.
+    function loadDust() {
+        var qs = 'page=' + state.dustPage + '&per_page=' + PER_PAGE +
+            '&kind=dust_deposit';
+        return API.get('/admin/exchange-reserve/entries?' + qs).then(function (res) {
+            var rows = res.data || [];
+            var gas = state.status && state.status.gas;
+            var summary = '<p class="text-muted">' + escapeHtml(String(res.total || 0)) + ' recorded' +
+                (gas
+                    ? (gas.min_xlm_deposit_minor > 0
+                        ? '. Threshold: under <span class="mono">' + escapeHtml(ReserveMath.display(gas.min_xlm_deposit_minor, 7)) + '</span> XLM.'
+                        : '. The threshold is off: no lumen payment is treated as dust.')
+                    : '.') +
+                '</p>';
+            var html = summary + '<div class="table-wrap"><table><thead><tr>' +
+                '<th>Seen</th><th>Amount (XLM)</th><th>Sender</th><th>Tx</th>' +
+                '</tr></thead><tbody>';
+            if (!rows.length) {
+                html += '<tr><td colspan="4" class="text-muted">No dust payments.</td></tr>';
+            }
+            rows.forEach(function (e) {
+                html += '<tr><td>' + escapeHtml(e.created_at) + '</td>' +
+                    '<td class="mono">' + escapeHtml(ReserveMath.display(e.delta, 7)) + '</td>' +
+                    '<td class="mono">' + escapeHtml(e.sender_address || '') +
+                    (e.sender_muxed ? ' <span class="badge neutral">muxed</span>' : '') + '</td>' +
+                    '<td class="mono">' + escapeHtml(e.stellar_tx_hash || '') + '</td></tr>';
+            });
+            html += '</tbody></table></div>';
+            document.getElementById('reserve-dust').innerHTML = html;
+            Paginate.renderControls({
+                page: res.page,
+                totalPages: Math.max(1, Math.ceil(res.total / res.per_page)),
+                totalItems: res.total
+            }, 'dust-pagination', function (page) {
+                state.dustPage = page;
+                loadDust();
+            });
+        });
+    }
+
     /* ---- refunds ----------------------------------------------------------- */
 
     function loadRefunds() {
@@ -995,7 +1040,9 @@
                 function () { return loadPositions().catch(function () { state.positions = null; }); },
                 sectionLoad('reserve-ledger', loadLedger),
                 sectionLoad('reserve-refunds', loadRefunds),
-                sectionLoad('reserve-replenishment', loadReplenishment)
+                sectionLoad('reserve-replenishment', loadReplenishment),
+                // After status: the note shows the configured threshold.
+                loadDust
             ],
             [loadQueues, loadUnmatched],
             showError

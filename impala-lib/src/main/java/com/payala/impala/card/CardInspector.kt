@@ -7,6 +7,7 @@ import com.impala.sdk.apdu4j.CommandAPDU
 import com.impala.sdk.flows.CardError
 import com.impala.sdk.flows.Hex
 import com.impala.sdk.flows.UuidBytes
+import com.impala.sdk.models.AuthCardKey
 import com.impala.sdk.models.CardPersonalization
 import com.impala.sdk.models.ImpalaException
 import com.impala.sdk.models.ImpalaVersion
@@ -51,6 +52,8 @@ class LastTransferSummary(
  * @property versionLine `major.minor · r<rev count> · g<short hash>`, e.g. `0.2 · r17 · g1a2b3c4d`
  * @property stateName `BLANK`, `INITIALIZED`, `PERSONALIZED`, `TERMINATED` or `UNKNOWN_0xNN`
  * @property flagNames the GET_PERSONALIZATION flag bits that are set, by name
+ * @property issuerAlg the curve of the card's issuer key, in the bridge's words: `p256` (version-1
+ *   certificates) or `p384` (version-2 certificates); null when the card carries no issuer key
  * @property certVerifiedByCardIssuer the certificate verifies under the card's own issuer key
  *   (null when the card carries no certificate or key)
  * @property lastTransfer `Masked(null)` when the card never signed a transfer; null when unread
@@ -61,6 +64,13 @@ class LastTransferSummary(
  *   over this account, card and key verifies); null when the key is unbound or an input is missing
  * @property stellarProofVerified the Stellar key's proof of possession for this account, card and
  *   P-256 key verifies; null as above
+ * @property authKeyFingerprint the fingerprint of the card's P-384 authentication key (applet 0.5),
+ *   or null for a card without one (an older applet, or a platform without P-384)
+ * @property authBindingVerified the card's P-256 key vouches for the authentication key (its
+ *   signature over this account, card and key verifies); null when the key is unbound (the card
+ *   is not personalized) or an input is missing
+ * @property authProofVerified the authentication key's proof of possession for this account, card
+ *   and P-256 key verifies; null as above
  */
 class CardInspection(
     val readAtEpochMs: Long,
@@ -93,7 +103,11 @@ class CardInspection(
     val stellarAddress: String? = null,
     val stellarEngine: String? = null,
     val stellarBindingVerified: Boolean? = null,
-    val stellarProofVerified: Boolean? = null
+    val stellarProofVerified: Boolean? = null,
+    val issuerAlg: String? = null,
+    val authKeyFingerprint: String? = null,
+    val authBindingVerified: Boolean? = null,
+    val authProofVerified: Boolean? = null
 ) {
     private var certMaterial: CertMaterial? = null
 
@@ -107,15 +121,24 @@ class CardInspection(
     }
 
     /**
-     * Whether this card's certificate verifies under [issuerPublicKeyHex] (130
-     * hex chars, an uncompressed P-256 point: the bridge's `/card-issuer`
-     * `public_key_hex`). Null when the inspection has no certificate (or the
-     * identity reads failed) or the key is not valid hex of that length.
+     * Whether this card's certificate verifies under [issuerPublicKeyHex]: the
+     * bridge's `/card-issuer` `public_key_hex`, an uncompressed point as 130
+     * hex chars (a P-256 issuer) or 194 (a P-384 issuer). The key's length
+     * decides the certificate version it is checked as, so a card certified
+     * by a key on one curve is false under a key on the other. Null when the
+     * inspection has no certificate (or the identity reads failed) or the key
+     * is not valid hex of either length.
      */
     fun certificateVerifiesUnder(issuerPublicKeyHex: String): Boolean? {
         val m = certMaterial ?: return null
+        val hex = issuerPublicKeyHex.trim()
+        val length = when (hex.length) {
+            2 * CardCertificates.P256_POINT_LENGTH -> CardCertificates.P256_POINT_LENGTH
+            2 * CardCertificates.P384_POINT_LENGTH -> CardCertificates.P384_POINT_LENGTH
+            else -> return null
+        }
         val key = try {
-            Hex.decode(issuerPublicKeyHex.trim(), 65)
+            Hex.decode(hex, length)
         } catch (_: IllegalArgumentException) {
             return null
         }
@@ -135,7 +158,10 @@ class CardInspection(
  * it: identity (GET_VERSION, GET_PERSONALIZATION, GET_USER_DATA,
  * GET_EC_PUB_KEY), IS_CARD_ALIVE, GET_RECEIVE_STATE, GET_LAST_TRANSFER and
  * GET_BALANCE, in that order, then GET_STELLAR_KEY for a card that advertises a
- * Stellar key (a card without one is not asked). Each step is separate, so a blank, terminated or
+ * Stellar key (a card without one is not asked) and GET_AUTH_KEY on applet 0.5
+ * or later (an older applet is not asked; a 0.5 card without a P-384 key
+ * answers that it has none, which is a result, not a failure). GET_PERSONALIZATION
+ * is read in the wide layout, the one that can show a P-384 issuer. Each step is separate, so a blank, terminated or
  * foreign card still yields a partial inspection; a tag loss ends the
  * inspection early (the remaining steps are not attempted). Card refusals are
  * recorded in [CardInspection.steps], never thrown.
@@ -177,6 +203,7 @@ object CardInspector {
         var lastTransfer: LastTransferSummary? = null
         var balance: Long? = null
         var stellarKey: StellarCardKey? = null
+        var authKey: AuthCardKey? = null
 
         private inline fun step(name: String, block: () -> Unit) {
             if (lost) return
@@ -251,6 +278,11 @@ object CardInspector {
             if (personalization?.stellarKey == true) {
                 step("GET_STELLAR_KEY") { stellarKey = sdk.getStellarKey() }
             }
+            // GET_AUTH_KEY exists from applet 0.5 on (two exchanges: the key, then the proof slot).
+            // A card whose platform has no P-384 answers 623D to the first and has no key.
+            if (version?.let { it.major > 0 || it.minor >= 5 } == true) {
+                step("GET_AUTH_KEY") { authKey = sdk.getAuthKey() }
+            }
             if (lost) ImpalaLibLog.w(TAG, "Inspection ended early: the card left the field or is not an Impala card")
             return this
         }
@@ -266,9 +298,10 @@ object CardInspector {
             val certVerified = if (haveCertInputs && issuerKey != null) {
                 CardCertificates.verify(issuerKey, p.programId, account, p.currency, pub, cert)
             } else null
+            // The certificate message's version follows the issuer key's curve (0x02 under P-384).
             val certId = if (p != null && account != null && pub != null) {
                 try {
-                    Hex.encode(MessageDigest.getInstance("SHA-256").digest(TransferProtocol.certMessage(p.programId, account, p.currency, pub)))
+                    Hex.encode(MessageDigest.getInstance("SHA-256").digest(TransferProtocol.certMessage(p.programId, account, p.currency, pub, p.certVersion)))
                 } catch (_: IllegalArgumentException) {
                     null
                 }
@@ -276,6 +309,8 @@ object CardInspector {
             val stellar = stellarKey
             val card = cardId
             val boundInputs = stellar != null && stellar.isBound && account != null && card != null && pub != null
+            val auth = authKey
+            val authInputs = auth != null && auth.isBound && account != null && card != null && pub != null
             val inspection = CardInspection(
                 readAtEpochMs = System.currentTimeMillis(),
                 aidHex = session.aidHex,
@@ -307,7 +342,11 @@ object CardInspector {
                 stellarAddress = stellar?.address,
                 stellarEngine = stellar?.engineName,
                 stellarBindingVerified = if (boundInputs) CardStellarKeys.bindingVerifies(pub!!, account!!, card!!, stellar!!) else null,
-                stellarProofVerified = if (boundInputs) CardStellarKeys.proofVerifies(pub!!, account!!, card!!, stellar!!) else null
+                stellarProofVerified = if (boundInputs) CardStellarKeys.proofVerifies(pub!!, account!!, card!!, stellar!!) else null,
+                issuerAlg = issuerKey?.let { CardCertificates.issuerAlg(it.size) },
+                authKeyFingerprint = auth?.let { CardCertificates.fingerprint(it.publicKey) },
+                authBindingVerified = if (authInputs) CardAuthKeys.bindingVerifies(pub!!, account!!, card!!, auth!!) else null,
+                authProofVerified = if (authInputs) CardAuthKeys.proofVerifies(pub!!, account!!, card!!, auth!!) else null
             )
             if (haveCertInputs) inspection.attachCertMaterial(p.programId, account, p.currency, pub, cert)
             return inspection

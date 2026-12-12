@@ -42,9 +42,11 @@ import javacard.security.ECPublicKey
  * keygen entropy from its own RNG. To match that, after a successful
  * INITIALIZE the card's key pair is re-set from a fresh JCA key through the
  * standard `ECPrivateKey.setS` / `ECPublicKey.setW` API ([distinctKeys]). The
- * same goes for the Stellar key of a card with the JavaCard 3.0.5 Ed25519
- * engine, whose scalar comes from that `KeyPair` too (the JavaCard 3.1 engine
- * of the simulated platform already draws real randomness).
+ * same goes for the P-384 authentication key of a card that has one, and for
+ * the Stellar key of a card with the JavaCard 3.0.5 Ed25519 engine, whose
+ * scalar comes from that `KeyPair` too (the JavaCard 3.1 engine of the
+ * simulated platform already draws real randomness). With [distinctKeys]
+ * off, every key jcardsim generates is the same on every run.
  *
  * **A card is a CAP on hardware.** Two things are chosen for a simulated card,
  * as for a real one:
@@ -59,7 +61,8 @@ import javacard.security.ECPublicKey
  *   card implements and which optional algorithms it really has
  *   ([CardPlatform.JC305], [CardPlatform.JC32] and their variants). The
  *   applet then meets what it would meet on such a card: an algorithm that is
- *   not there, a curve the card will not compute on, no memory left.
+ *   not there (EdDSA, or P-384: [CardPlatform.JC305_NO_P384]), a curve the
+ *   card will not compute on, no memory left.
  *
  * Name either and the other follows: a CAP alone runs on the lowest hardware
  * that loads it with every optional algorithm present (`soft` and `none` on
@@ -140,12 +143,28 @@ class SimulatorBibo @JvmOverloads constructor(
         val priv = field("cardECPrivateKey") as ECPrivateKey
         val pub = field("cardECPublicKey") as ECPublicKey
         val fresh = Jca.genP256()
-        val d = (fresh.private as JcaECPrivateKey).s.toFixed32()
+        val d = (fresh.private as JcaECPrivateKey).s.toFixed(32)
         val w = Jca.uncompressedPoint(fresh.public as JcaECPublicKey)
         priv.setS(d, 0, d.size.toShort())
         pub.setW(w, 0, w.size.toShort())
         d.fill(0)
         reseedStellarKey(field("stellarKey"))
+        reseedAuthKey(field("authPrivateKey") as ECPrivateKey?, field("authPublicKey") as ECPublicKey?)
+    }
+
+    /**
+     * Gives a card with a P-384 authentication key a random one, as
+     * [reseedCardKey] does for the P-256 key. Nothing to do on a card without
+     * the key (a platform without P-384).
+     */
+    private fun reseedAuthKey(priv: ECPrivateKey?, pub: ECPublicKey?) {
+        if (priv == null || pub == null) return
+        val fresh = Jca.genP384()
+        val d = (fresh.private as JcaECPrivateKey).s.toFixed(48)
+        val w = Jca.uncompressedPoint(fresh.public as JcaECPublicKey)
+        priv.setS(d, 0, d.size.toShort())
+        pub.setW(w, 0, w.size.toShort())
+        d.fill(0)
     }
 
     /**
@@ -160,7 +179,7 @@ class SimulatorBibo @JvmOverloads constructor(
         fun member(name: String) = engine.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(engine)
         val order = BigInteger(1, engine.javaClass.getDeclaredField("L").apply { isAccessible = true }.get(null) as ByteArray)
         val random = SecureRandom()
-        val scalar = (BigInteger(order.bitLength() + 64, random).mod(order - BigInteger.ONE) + BigInteger.ONE).toFixed32()
+        val scalar = (BigInteger(order.bitLength() + 64, random).mod(order - BigInteger.ONE) + BigInteger.ONE).toFixed(32)
         val prefix = ByteArray(32).also { random.nextBytes(it) }
         (member("scalarKey") as ECPrivateKey).setS(scalar, 0, 32)
         (member("prefixKey") as AESKey).setKey(prefix, 0)
@@ -169,9 +188,9 @@ class SimulatorBibo @JvmOverloads constructor(
         prefix.fill(0)
     }
 
-    private fun BigInteger.toFixed32(): ByteArray {
-        val raw = toByteArray().let { if (it.size > 32) it.copyOfRange(it.size - 32, it.size) else it }
-        return ByteArray(32 - raw.size) + raw
+    private fun BigInteger.toFixed(size: Int): ByteArray {
+        val raw = toByteArray().let { if (it.size > size) it.copyOfRange(it.size - size, it.size) else it }
+        return ByteArray(size - raw.size) + raw
     }
 
     override fun close() {}

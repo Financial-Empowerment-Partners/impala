@@ -809,6 +809,22 @@ pub struct SetCardStellarKeyRequest {
     pub stellar_proof_sig: String,
 }
 
+/// `PUT /card/auth-key`: the P-384 authentication key of an applet 0.5 card
+/// and the two cross-signatures it made at personalization
+/// (`docs/pqc-p384.md` §4.3). All four fields are required.
+#[derive(Deserialize)]
+pub struct SetCardAuthKeyRequest {
+    pub card_id: String,
+    /// 194 lowercase hex characters: the uncompressed P-384 point.
+    pub auth_pubkey: String,
+    /// Lowercase hex of the trimmed DER signature by the card's P-256 key
+    /// over `AKEY_A`.
+    pub auth_binding_sig: String,
+    /// Lowercase hex of the trimmed DER signature by the P-384 key over
+    /// `AKEY_B`.
+    pub auth_proof_sig: String,
+}
+
 #[derive(Serialize)]
 pub struct CardResponse {
     pub success: bool,
@@ -841,6 +857,10 @@ pub struct Sep10TokenRequest {
     pub transaction: String,
     #[serde(default)]
     pub pin_proof: Option<String>,
+    /// The PIN proof by an applet 0.5 card's P-384 authentication key
+    /// (`docs/pqc-p384.md` §4.4), beside the P-256 one.
+    #[serde(default)]
+    pub pin_proof_p384: Option<String>,
     #[serde(default)]
     pub device_key_id: Option<String>,
     #[serde(default)]
@@ -970,11 +990,17 @@ pub struct GenerateIssuerKeyRequest {
     pub confirm_supersede: Option<String>,
     #[serde(default)]
     pub confirm_phrase: Option<String>,
+    /// The key's curve: `p256` (default) or `p384` (043). A P-384 issuer
+    /// signs version-2 certificates, which only applet 0.5 cards verify.
+    #[serde(default)]
+    pub alg: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct GenerateIssuerKeyResponse {
     pub version: i32,
+    /// `p256` or `p384`. Appended in 043.
+    pub alg: String,
     pub public_key_hex: String,
     pub fingerprint: String,
     pub redemption_uuid: String,
@@ -987,6 +1013,8 @@ pub struct GenerateIssuerKeyResponse {
 pub struct IssuerKeyView {
     pub version: i32,
     pub state: String,
+    /// `p256` or `p384`. Appended in 043.
+    pub alg: String,
     pub public_key_hex: String,
     pub fingerprint: String,
     pub generated_by: String,
@@ -1020,6 +1048,11 @@ pub struct CertifyCardResponse {
     pub issuer_version: i32,
     /// DER ECDSA over the 114-byte CERT message: PERSONALIZE part C.
     pub issuer_cert_hex: String,
+    /// The CERT message version byte: 1 under a P-256 issuer key, 2 under a
+    /// P-384 one. Appended in 043.
+    pub cert_version: u8,
+    /// The issuer key's curve, `p256` or `p384`. Appended in 043.
+    pub issuer_alg: String,
     pub cert_message_hex: String,
     pub cert_id: String,
     /// PERSONALIZE part B.
@@ -1427,11 +1460,20 @@ pub struct CardTokenExchangeRequest {
     pub card_id: String,
     /// Hex-encoded ASN.1 DER ECDSA-SHA256 signature from the card (INS_SIGN_AUTH).
     pub signature: String,
+    /// The same challenge signed by an applet 0.5 card's P-384 authentication
+    /// key (`SIGN_AUTH_384`, hex DER; `docs/pqc-p384.md` §4.4). Such a card
+    /// sends both; a card whose key is registered is verified under this one
+    /// only.
+    #[serde(default)]
+    pub signature_p384: Option<String>,
     /// Optional MFA extras over the same challenge the card signed
     /// (`docs/mfa-card-pin-biometrics.md` §5.1): a card PIN proof (hex DER,
     /// `SIGN_AUTH` P1=0x01) and/or a phone device-key assertion.
     #[serde(default)]
     pub pin_proof: Option<String>,
+    /// The PIN proof by the P-384 authentication key (`SIGN_AUTH_384` P1=0x01).
+    #[serde(default)]
+    pub pin_proof_p384: Option<String>,
     #[serde(default)]
     pub device_key_id: Option<String>,
     #[serde(default)]
@@ -1929,6 +1971,13 @@ pub struct ReserveEntryView {
     pub stellar_tx_hash: Option<String>,
     pub admin_account_id: Option<String>,
     pub note: Option<String>,
+    /// Payer of an inbound payment (deposits, unmatched and dust credits).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_address: Option<String>,
+    /// Set when the payer used a muxed account: `sender_address` is then a
+    /// shared base address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_muxed: Option<String>,
     pub created_at: String,
 }
 
@@ -2107,8 +2156,11 @@ pub struct ReserveSettingsUpdateRequest {
 /// `GET /admin/exchange-reserve/refunds` query.
 #[derive(Debug, Deserialize)]
 pub struct ReserveRefundListQuery {
-    #[serde(flatten)]
-    pub page: PaginationParams,
+    // Not `#[serde(flatten)] PaginationParams`: see ReserveEntryListQuery.
+    #[serde(default = "default_page")]
+    pub page: u64,
+    #[serde(default = "default_per_page")]
+    pub per_page: u64,
     #[serde(default)]
     pub status: Option<String>,
 }

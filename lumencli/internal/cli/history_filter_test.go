@@ -135,23 +135,37 @@ var parseAssetCases = []struct {
 	native       bool
 	code, issuer string
 	errHas       string // "" = accepted
+	env          map[string]string
 }{
-	{"native word", "native", true, "", "", ""},
-	{"XLM", "XLM", true, "", "", ""},
-	{"lowercase xlm", "xlm", true, "", "", ""},
-	{"issued CODE:ISSUER", "USDC:" + assetIssuer, false, "USDC", assetIssuer, ""},
-	{"12-character code", "ABCDEFGHIJKL:" + assetIssuer, false, "ABCDEFGHIJKL", assetIssuer, ""},
-	{"bare code", "USDC", false, "", "", "issuer is required"},
-	{"bad issuer", "USDC:not-an-issuer", false, "", "", "invalid asset issuer"},
-	{"over-long code", "ABCDEFGHIJKLM:" + assetIssuer, false, "", "", "at most 12 characters"},
-	{"empty code", ":" + assetIssuer, false, "", "", "issuer is required"},
-	{"empty", "", false, "", "", "requires a value"},
+	{"native word", "native", true, "", "", "", nil},
+	{"XLM", "XLM", true, "", "", "", nil},
+	{"lowercase xlm", "xlm", true, "", "", "", nil},
+	{"issued CODE:ISSUER", "USDC:" + assetIssuer, false, "USDC", assetIssuer, "", nil},
+	{"12-character code", "ABCDEFGHIJKL:" + assetIssuer, false, "ABCDEFGHIJKL", assetIssuer, "", nil},
+	{"bare code", "USDC", false, "", "", "issuer is required", nil},
+	{"bad issuer", "USDC:not-an-issuer", false, "", "", "invalid asset issuer", nil},
+	{"over-long code", "ABCDEFGHIJKLM:" + assetIssuer, false, "", "", "at most 12 characters", nil},
+	{"empty code", ":" + assetIssuer, false, "", "", "issuer is required", nil},
+	{"empty", "", false, "", "", "requires a value", nil},
+	{"punctuation in code", "US-D:" + assetIssuer, false, "", "", "letters and digits only", nil},
+
+	// The stablecoin aliases: a bare USDC / USDT0 takes its issuer from the
+	// environment and from nowhere else.
+	{"USDC alias", "USDC", false, "USDC", assetIssuer, "", map[string]string{EnvUSDCIssuer: assetIssuer}},
+	{"USDT0 alias", "USDT0", false, "USDT0", assetIssuer, "", map[string]string{EnvUSDT0Issuer: assetIssuer}},
+	{"alias is case-insensitive", "usdt0", false, "USDT0", assetIssuer, "", map[string]string{EnvUSDT0Issuer: assetIssuer}},
+	{"alias unset names its variable", "USDT0", false, "", "", "$" + EnvUSDT0Issuer, nil},
+	{"each alias reads only its own variable", "USDT0", false, "", "", "issuer is required", map[string]string{EnvUSDCIssuer: assetIssuer}},
+	{"alias with a bad issuer", "USDC", false, "", "", "invalid USDC issuer in $" + EnvUSDCIssuer, map[string]string{EnvUSDCIssuer: "GNOPE"}},
+	{"explicit issuer beats the environment", "USDC:" + assetIssuer, false, "USDC", assetIssuer, "",
+		map[string]string{EnvUSDCIssuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"}},
+	{"other bare codes get no alias", "EURC", false, "", "", "issuer is required", map[string]string{EnvUSDCIssuer: assetIssuer}},
 }
 
 func TestParseAssetSpec(t *testing.T) {
 	for _, tt := range parseAssetCases {
 		t.Run(tt.name, func(t *testing.T) {
-			spec, err := parseAssetSpec(tt.in)
+			spec, err := parseAssetSpec(tt.in, func(k string) string { return tt.env[k] })
 			if tt.errHas != "" {
 				if err == nil {
 					t.Fatalf("parseAssetSpec(%q) = %+v, want error containing %q", tt.in, spec, tt.errHas)
@@ -182,7 +196,7 @@ func FuzzParseAsset(f *testing.F) {
 		f.Add(tt.in)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
-		spec, err := parseAssetSpec(s)
+		spec, err := parseAssetSpec(s, func(string) string { return assetIssuer })
 		if (spec == nil) == (err == nil) {
 			t.Errorf("parseAssetSpec(%q) = %+v, %v: want exactly one of spec, error", s, spec, err)
 		}
